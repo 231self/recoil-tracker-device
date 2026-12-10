@@ -1,0 +1,18 @@
+mach create "Nano 33 BLE Sense Rev2 serial check"
+machine LoadPlatformDescription @platforms/cpus/nrf52840.repl
+machine LoadPlatformDescriptionFromString """
+gpio0:
+    13 -> builtinLed@0
+
+builtinLed: Miscellaneous.LED @ gpio0 13
+"""
+sysbus LoadELF $firmware
+showAnalyzer sysbus.uart0
+
+emulation RunFor "0.25"
+sysbus.gpio0.builtinLed State
+emulation RunFor "0.5"
+sysbus.gpio0.builtinLed State
+emulation RunFor "0.5"
+sysbus.gpio0.builtinLed State
+quit

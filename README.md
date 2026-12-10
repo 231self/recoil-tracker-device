@@ -1,0 +1,35 @@
+# Recoil tracker — device (public)
+
+Open hardware and firmware side of the recoil tracking device: a Nano 33 BLE
+Sense Rev2 (nRF52840, BMI270 IMU) carried in a 3D-printed Glock magazine
+base plate housing.
+
+## What lives here
+
+- `nano-serial-check/` — Arduino bench sketch and Renode check for the
+  Nano 33 BLE Sense Rev2.
+- Firmware for the tracker (capture, segmentation, recoil/non-recoil
+  labeling) — coming with implementation.
+- The **tracker sync contract** — the normative, versioned wire protocol
+  shared with the apps (session identity, envelope, timestamps, label enum,
+  provenance stamps). Owned here because firmware emits it; the private apps
+  repo consumes it and must not fork it.
+- Magazine base plate housing CAD and Bambu Lab print files (open hardware).
+
+## Platform
+
+- Glock 45 Gen5 MOS (Vortex Defender ST optic); the device rides the
+  magazine base plate — the pistol itself is never modified.
+- Housing printed on a Bambu Lab printer (X1C/P1S, hardened nozzle) in
+  PAHT-CF/PA6-CF or PC blend, TPU shock features.
+
+## Safety
+
+This is a sensing accessory for data collection. It is not a fire-control
+part: the device interacts with the magazine only. Verify local law and
+follow the acceptance criteria in the project plan before any live-fire
+testing.
+
+## Related repos
+
+- `recoil-tracker-apps` (private) — Android apps, simulation, analytics.
