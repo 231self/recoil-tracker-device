@@ -15,6 +15,9 @@ base plate housing.
   provenance stamps). Owned here because firmware emits it; the private apps
   repo consumes it and must not fork it.
 - Magazine base plate housing CAD and Bambu Lab print files (open hardware).
+- `openspec/` — this repo's OpenSpec planning workspace: change proposals,
+  specs, designs, and task checklists for the device side, including the
+  tracker sync contract spec.
 
 ## Platform
 

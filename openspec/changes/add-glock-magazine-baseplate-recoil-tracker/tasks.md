@@ -1,0 +1,30 @@
+# Implementation checklist
+
+## 1. Magazine base plate housing
+
+- [ ] 1.1 Measure the OEM Glock 45 Gen5 magazine body, floor plate, spring-insert interface, and magwell geometry, plus the grip/beavertail envelope; record them as the mounting datum and exclusion volumes. Emit numeric acceptance criteria: sensor-frame tolerance, mass budget, drop test height and count, and round count.
+- [ ] 1.2 Decide the form: an add-on that attaches to the OEM base plate, or our own OEM-style base plate containing the device. Evaluate both for seating along the 22-degree insertion axis, magazine catch engagement, drop-free, and spring retention.
+- [ ] 1.3 Design retention: electronics retained under drops with a positive secondary lock and witness-mark inspection, spring-insert retention for the integrated form, and a snubbed TPU shock mount with hard stop; state the retention margin multiple over worst-case drop and recoil loads.
+- [ ] 1.4 Model the housing as a print-ready 3D part — the base plate interface plus the board cavity, TPU shock features, battery cavity, USB-C opening, status LED window, and bore-aligned datum shoulders — and deliver native CAD plus STEP and a 3MF/STL with a Bambu Studio profile (X1C/P1S with hardened nozzle; material, wall thickness, infill, print orientation, support strategy).
+- [ ] 1.5 Print, fit, and iterate; verify board retention, seating and drop-free, magazine feeding function against the same magazine with its OEM floor plate, and run the documented drop test against the housing spec scenarios.
+
+## 2. Motion capture firmware
+
+- [ ] 2.1 Bring up continuous IMU capture in the bore-aligned frame at 1.6 kHz with saturation flags, feeding a ring buffer; state units (g, deg/s, ms) in the data format.
+- [ ] 2.2 Implement onset detection and segmentation into labeled segments: recoil (pre/post context, shot counter), non-recoil classes (tremor, trigger-press, rack, mag-change, holster, bump), and `unknown`, with configurable thresholds and directional priors from known handling geometry (magazine insertion at ~22 degrees from vertical — assumed until measured in 1.1 — slide travel along the bore).
+- [ ] 2.3 Stamp each segment with the canonical label, its full-rate samples, and the detection-config/algorithm version, per the tracker sync contract.
+- [ ] 2.4 Implement the emitting side of the tracker sync contract (session id, chunked acknowledged envelope, resume, integrity counts and hash) and session export over BLE/USB.
+- [ ] 2.5 Implement the calibration routine (rest on level surface + rack-slide gesture), store the per-device alignment, and apply it to exported data.
+
+## 3. Verify attribution
+
+- [ ] 3.1 Run the scripted handling session (rack, mag change at its 22-degree angle, holster, dry fire, tremor at rest) and confirm zero shots labeled and every movement retained with the right class.
+- [ ] 3.2 Run a live-fire string and confirm an exact shot count with per-shot timestamps; reprocess the record with tuned thresholds after the session.
+- [ ] 3.3 After the documented round count, re-inspect housing retention and sensor alignment (including the drop test), then replay a session in the Android tabletop plot.
+- [ ] 3.4 Sync a captured session end-to-end and confirm record counts, label enum values, and algorithm-version stamps match the tracker sync contract, with the clock anchor recorded.
+
+## 4. Repository setup
+
+- [x] 4.1 Create the public device repository (`recoil-tracker-device`) and move `nano-serial-check` into it.
+- [ ] 4.2 Implement the tracker sync contract as versioned protocol artifacts in this repository (wire format, label enum, timestamp epoch) that firmware emits, and land firmware work under it.
+- [ ] 4.3 Add the housing CAD and Bambu print files as open hardware and verify a clean build/flash path from a fresh clone.
