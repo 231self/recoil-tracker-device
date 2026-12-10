@@ -21,6 +21,16 @@ jj describe -m "device: <what changed and why>"
 jj commit -m "device: <what changed and why>"
 ```
 
+After committing on `main`, move the bookmark and push explicitly — jj
+does **not** move `main` on `jj commit`:
+
+```sh
+jj bookmark set main --to @-
+jj git push --branch main
+```
+
+(If the remote bookmark is untracked: `jj bookmark track main@origin` first.)
+
 - Name the workspace after the work item (e.g. `motion-capture-2-1`,
   matching an OpenSpec task).
 - One active workspace per work item; no long-lived shared workspaces.
