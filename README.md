@@ -47,7 +47,8 @@ testing.
 
 Firmware, docs, and software in this repository are under the
 [MIT License](LICENSE). Hardware design files (CAD, 3MF/STL, print
-profiles) are additionally under CC BY-SA 4.0 (see the note in LICENSE).
+profiles) are additionally under CC BY-SA 4.0 — see
+[LICENSE-HARDWARE.md](LICENSE-HARDWARE.md).
 
 ## Related repos
 
