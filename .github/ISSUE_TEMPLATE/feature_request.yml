@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a change to firmware, hardware, or the sync contract
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Large changes (hardware geometry, sync contract changes, new
+        detection behavior) should start as a discussion in the issue before
+        code. Contract changes are breaking changes and need coordination.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: This proposal does not modify or interfere with any fire-control mechanism.
+          required: true

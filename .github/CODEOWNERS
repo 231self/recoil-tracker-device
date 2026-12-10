@@ -1,0 +1,5 @@
+# Default owners for everything in the repo.
+* @amit231self
+
+# The sync contract is normative — changes need maintainer review.
+/openspec/changes/*/specs/tracker-sync-contract/ @amit231self

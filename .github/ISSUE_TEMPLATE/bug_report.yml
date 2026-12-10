@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a problem with firmware, hardware, or the sync contract
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Safety issues** (retention loss, magazine
+        disassembly, fire-control interference) must go through
+        [private reporting](../../SECURITY.md) instead.
+  - type: input
+    id: board
+    attributes:
+      label: Board revision
+      description: Nano 33 BLE Sense Rev2 revision / device unit id
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware revision
+      description: Commit hash or release version
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include what you expected and what you observed.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Logs, capture data, photos of the housing, etc.

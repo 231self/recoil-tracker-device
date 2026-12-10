@@ -33,6 +33,22 @@ part: the device interacts with the magazine only. Verify local law and
 follow the acceptance criteria in the project plan before any live-fire
 testing.
 
+## Contributing and community
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — workflow (jj, `.worktrees/`), ground
+  rules, and what makes a good contribution.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1.
+- [SECURITY.md](SECURITY.md) — private vulnerability and safety-defect
+  reporting.
+- [CHANGELOG.md](CHANGELOG.md) — notable changes, Keep a Changelog format.
+- [skills.md](skills.md) — jj conventions for development.
+
+## License
+
+Firmware, docs, and software in this repository are under the
+[MIT License](LICENSE). Hardware design files (CAD, 3MF/STL, print
+profiles) are additionally under CC BY-SA 4.0 (see the note in LICENSE).
+
 ## Related repos
 
 - `recoil-tracker-apps` (private) — Android apps, simulation, analytics.
