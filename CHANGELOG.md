@@ -14,4 +14,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OpenSpec planning: magazine base plate housing, recoil motion capture,
   and the tracker sync contract (`openspec/changes/`).
 - Open-source project files: license, contribution guide, code of conduct,
-  security policy, CI.
+  security policy, change log, DISCLAIMER, CI.

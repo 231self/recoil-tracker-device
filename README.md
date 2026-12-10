@@ -29,9 +29,10 @@ base plate housing.
 ## Safety
 
 This is a sensing accessory for data collection. It is not a fire-control
-part: the device interacts with the magazine only. Verify local law and
-follow the acceptance criteria in the project plan before any live-fire
-testing.
+part: the device interacts with the magazine only. **Read
+[DISCLAIMER.md](DISCLAIMER.md) before using anything from this
+repository.** Verify local law and follow the acceptance criteria in the
+project plan before any live-fire testing.
 
 ## Contributing and community
 
@@ -40,6 +41,8 @@ testing.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1.
 - [SECURITY.md](SECURITY.md) — private vulnerability and safety-defect
   reporting.
+- [DISCLAIMER.md](DISCLAIMER.md) — liability, experimental-part, and
+  trademark notice.
 - [CHANGELOG.md](CHANGELOG.md) — notable changes, Keep a Changelog format.
 - [skills.md](skills.md) — jj conventions for development.
 

@@ -11,7 +11,9 @@ housing.
   collection, not a fire-control part. Contributions must not modify,
   retain, or interfere with any firearm fire-control mechanism. Follow all
   local laws; live-fire verification happens only per the acceptance
-  criteria in `openspec/`.
+  criteria in `openspec/`. Read [DISCLAIMER.md](DISCLAIMER.md) — all
+  contributors and users carry their own liability for firearm-adjacent
+  work.
 - **Be civil.** This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 - **The sync contract is normative.** Wire format, label enum, and
   timestamp epoch live here and are versioned. Changing the contract is a
