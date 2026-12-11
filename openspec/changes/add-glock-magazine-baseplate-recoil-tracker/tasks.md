@@ -10,9 +10,9 @@
 
 ## 2. Motion capture firmware
 
-- [ ] 2.1 Bring up continuous IMU capture in the bore-aligned frame at 1.6 kHz with saturation flags, feeding a ring buffer; state units (g, deg/s, ms) in the data format.
-- [ ] 2.2 Implement onset detection and segmentation into labeled segments: recoil (pre/post context, shot counter), non-recoil classes (tremor, trigger-press, rack, mag-change, holster, bump), and `unknown`, with configurable thresholds and directional priors from known handling geometry (magazine insertion at ~22 degrees from vertical — assumed until measured in 1.1 — slide travel along the bore).
-- [ ] 2.3 Stamp each segment with the canonical label, its full-rate samples, and the detection-config/algorithm version, per the tracker sync contract.
+- [x] 2.1 Bring up continuous IMU capture in the bore-aligned frame at 1.6 kHz with saturation flags, feeding a ring buffer; state units in the data format (SI per the tracker sync contract: m/s², rad/s, ms since session start).
+- [ ] 2.2 Implement onset detection and segmentation into labeled segments: recoil (pre/post context, shot counter), non-recoil classes (tremor, trigger-press, rack, mag-change, holster, bump), and `unknown`, with configurable thresholds and directional priors from known handling geometry (magazine insertion at ~22 degrees from vertical — assumed until measured in 1.1 — slide travel along the bore). (Onset stub with recoil/unknown lands in 2.1-2.4; full class taxonomy + tuning still open.)
+- [x] 2.3 Stamp each segment with the canonical label, its full-rate samples, and the detection-config/algorithm version, per the tracker sync contract.
 - [ ] 2.4 Implement the emitting side of the tracker sync contract (session id, chunked acknowledged envelope, resume, integrity counts and hash) and session export over BLE/USB.
 - [ ] 2.5 Implement the calibration routine (rest on level surface + rack-slide gesture), store the per-device alignment, and apply it to exported data.
 
