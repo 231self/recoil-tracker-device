@@ -1,0 +1,179 @@
+// Cross-language golden test: the firmware's canonical JSON encoder and
+// SHA-256 contentHash must reproduce the pinned values in
+// protocol/golden/ (computed independently with shasum and cross-checked
+// against the apps repo's SyncContractTest.kt).
+//
+// Build (from the repo root):
+//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+//     firmware/host-tests/contract_golden_test.cpp \
+//     firmware/recoil-tracker/contract_framing.cpp \
+//     firmware/recoil-tracker/sha256.cpp -o build/contract_golden_test
+//   ./build/contract_golden_test [protocol/golden]
+// Exit 0 = all checks pass.
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "contract_framing.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char* what, const std::string& detail = "") {
+  if (ok) {
+    std::printf("PASS %s\n", what);
+  } else {
+    failures++;
+    std::printf("FAIL %s%s%s\n", what, detail.empty() ? "" : ": ",
+                detail.c_str());
+  }
+}
+
+// protocol/golden/segment-s0.list.json — exact bytes, no trailing newline.
+const char kGoldenPreimage[] =
+    "[{\"segmentId\":\"s0\",\"label\":\"recoil\",\"tStartMs\":1000,"
+    "\"tEndMs\":1060,\"algorithmVersion\":3,\"samples\":{\"sampleRateHz\":"
+    "1600.0,\"accel\":[0.1,0.2,9.81,-0.3,0.0,9.79],\"gyro\":[0.01,-0.02,"
+    "1.5,0.02,-0.01,0.4]}}]";
+
+const char kGoldenSegmentHash[] =
+    "85962d4006fe826e266b9a2766cd4c4abb8bddbb7cb854bcf65f24636fc336fa";
+const char kGoldenEmptyHash[] =
+    "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+contract::SegmentRecord makeGoldenSegment() {
+  static const float accel[] = {0.1f, 0.2f, 9.81f, -0.3f, 0.0f, 9.79f};
+  static const float gyro[] = {0.01f, -0.02f, 1.5f, 0.02f, -0.01f, 0.4f};
+  contract::SegmentRecord seg;
+  seg.segmentId = "s0";
+  seg.label = contract::Label::Recoil;
+  seg.tStartMs = 1000;
+  seg.tEndMs = 1060;
+  seg.algorithmVersion = 3;
+  seg.samples.sampleRateHz = 1600.0f;
+  seg.samples.accel = accel;
+  seg.samples.gyro = gyro;
+  seg.samples.sampleCount = 2;
+  return seg;
+}
+
+void testFloatFormatting() {
+  struct Case {
+    float value;
+    const char* expected;  // Java Float.toString byte form
+  };
+  // Verified against jshell: Float.toString / Double.toString output.
+  static const Case kCases[] = {
+      {1600.0f, "1600.0"},   {0.1f, "0.1"},         {9.81f, "9.81"},
+      {-0.3f, "-0.3"},       {0.0f, "0.0"},         {-0.0f, "-0.0"},
+      {9.79f, "9.79"},       {0.01f, "0.01"},       {-0.02f, "-0.02"},
+      {1.5f, "1.5"},         {0.02f, "0.02"},       {-0.01f, "-0.01"},
+      {0.4f, "0.4"},         {1.0E7f, "1.0E7"},     {9.9E-4f, "9.9E-4"},
+      {0.001f, "0.001"},     {1.6E-5f, "1.6E-5"},   {1000000.0f, "1000000.0"},
+      {8388609.0f, "8388609.0"}, {1.0E7f, "1.0E7"}, {-39.25f, "-39.25"},
+      {2.5E-4f, "2.5E-4"},   {0.00099f, "9.9E-4"},
+  };
+  for (const Case& c : kCases) {
+    char buf[48];
+    bool ok = contract::formatCanonicalFloat(c.value, buf, sizeof buf);
+    std::string detail =
+        std::string(ok ? buf : "<error>") + " != " + c.expected;
+    check(ok && strcmp(buf, c.expected) == 0, "formatCanonicalFloat",
+          detail);
+  }
+  char buf[8];
+  check(!contract::formatCanonicalFloat(0.0f / 0.0f, buf, sizeof buf),
+        "formatCanonicalFloat rejects NaN");
+}
+
+void testGoldenPreimage(const char* goldenDir) {
+  contract::SegmentRecord seg = makeGoldenSegment();
+  char out[4096];
+  int len = contract::serializeSegments(&seg, 1, out, sizeof out);
+  check(len == int(strlen(kGoldenPreimage)) &&
+            strcmp(out, kGoldenPreimage) == 0,
+        "serializeSegments == protocol/golden/segment-s0.list.json bytes",
+        len < 0 ? std::string("serialize failed") : std::string(out));
+
+  if (len > 0) {
+    char hash[65];
+    contract::contentHashOf(out, size_t(len), hash);
+    check(strcmp(hash, kGoldenSegmentHash) == 0, "segment-s0 contentHash",
+          hash);
+  }
+
+  // Byte-compare against the golden file itself when a path is given.
+  if (goldenDir) {
+    std::string path = std::string(goldenDir) + "/segment-s0.list.json";
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string fileBytes = ss.str();
+    check(fileBytes == kGoldenPreimage, "golden file bytes == embedded copy",
+          path);
+  }
+}
+
+void testEmptyList() {
+  char out[8];
+  int len = contract::serializeSegments(nullptr, 0, out, sizeof out);
+  check(len == 2 && strcmp(out, "[]") == 0, "empty segments preimage",
+        out);
+  char hash[65];
+  contract::contentHashOf(out, size_t(len), hash);
+  check(strcmp(hash, kGoldenEmptyHash) == 0, "empty-list contentHash", hash);
+}
+
+void testChunkEnvelope() {
+  contract::SegmentRecord seg = makeGoldenSegment();
+  contract::SyncChunk chunk;
+  chunk.sessionId = "sess-abc";
+  chunk.chunkIndex = 0;
+  chunk.segments = &seg;
+  chunk.segmentCount = 1;
+
+  char out[4096];
+  int len = contract::serializeChunk(chunk, out, sizeof out);
+  check(len > 0, "serializeChunk succeeds", len < 0 ? "overflow" : "");
+  if (len <= 0) return;
+
+  static const char kPrefix[] =
+      "{\"sessionId\":\"sess-abc\",\"chunkIndex\":0,\"segments\":[";
+  check(strncmp(out, kPrefix, strlen(kPrefix)) == 0,
+        "chunk envelope field order (sessionId,chunkIndex,segments)", out);
+  check(strstr(out, "\"recordCount\":1") != nullptr, "chunk recordCount");
+  std::string needle =
+      std::string("\"contentHash\":\"") + kGoldenSegmentHash + "\"";
+  check(strstr(out, needle.c_str()) != nullptr, "chunk contentHash field",
+        out);
+  // Envelope must end with the hash field (declaration order).
+  static const char kSuffix[] = "\"}";
+  check(len >= 2 && strcmp(out + len - 2, kSuffix) == 0, "chunk suffix");
+
+  // Overflow behavior: a too-small buffer must fail, not truncate.
+  char small[64];
+  check(contract::serializeChunk(chunk, small, sizeof small) == -1,
+        "serializeChunk rejects undersized buffer");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const char* goldenDir = argc > 1 ? argv[1] : nullptr;
+
+  testFloatFormatting();
+  testGoldenPreimage(goldenDir);
+  testEmptyList();
+  testChunkEnvelope();
+
+  if (failures == 0) {
+    std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);
+    return 0;
+  }
+  std::printf("GOLDEN_CROSSCHECK_FAIL %d failure(s)\n", failures);
+  return 1;
+}
