@@ -31,5 +31,5 @@
 
 ## 5. CI/CD
 
-- [ ] 5.1 Extend GitHub Actions CI: add a Renode check job alongside the arduino-cli compile, and keep the OpenSpec validation job green.
-- [ ] 5.2 Add a tag-triggered release workflow publishing firmware artifacts (ELF/hex) with release notes derived from CHANGELOG.md.
+- [x] 5.1 Extend GitHub Actions CI: add a Renode check job alongside the arduino-cli compile, and keep the OpenSpec validation job green.
+- [x] 5.2 Add a tag-triggered release workflow publishing firmware artifacts (ELF/hex) with release notes derived from CHANGELOG.md.
