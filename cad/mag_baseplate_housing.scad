@@ -93,10 +93,11 @@ wire_slot_y        = -10.0;// TODO(measure): wire slot slot centre, fore/aft [AS
 tpu_fit           = 0.15; // TODO(measure): liner-to-cavity clearance [ASSUMED 0.15 mm]
 board_slot_clear  = 0.3;  // TODO(measure): board clearance in the liner opening [ASSUMED 0.3 mm]
 board_end_clear   = 1.5;  // TODO(measure): board clearance per end of the cavity [ASSUMED 1.5 mm]
-tpu_snub_r        = 0.9;  // TPU snub sphere radius [ASSUMED 0.9 mm]
-tpu_snub_embed    = 0.3;  // snub sphere centre inside the liner wall [ASSUMED 0.3 mm]
-tpu_snub_dimple_r = 2.25; // matching dimple sphere radius in the cavity wall [ASSUMED 2.25 mm]
-tpu_snub_dimple_depth = 0.8; // dimple depth into the cavity wall [ASSUMED 0.8 mm]
+tpu_snub_r        = 0.9;  // board-snub sphere radius on the liner rim [ASSUMED 0.9 mm]
+tpu_snub_embed    = 0.3;  // board-snub sphere centre inside the liner rim wall -> 0.6 mm protrusion [ASSUMED 0.3 mm]
+tpu_ret_protr     = 0.15; // liner retention-bump protrusion past the liner outer face [ASSUMED 0.15 mm]
+tpu_ret_dimple_r  = 2.25; // matching dimple sphere radius in the cavity wall [ASSUMED 2.25 mm]
+tpu_ret_dimple_depth = 0.4; // dimple depth into the cavity wall [ASSUMED 0.4 mm]
 
 // --- design constants (chosen, not measured) -------------------------------
 comp_clear        = 0.4;  // components-to-cavity-floor clearance
@@ -174,8 +175,10 @@ rim_top_z         = comp_face_z;
 board_open_w      = board_w + 2 * board_slot_clear;
 board_open_l      = board_l + 2 * board_slot_clear;
 
-// Snub / dimple station on the liner walls.
-snub_z = (liner_bottom_z + rim_top_z) / 2;
+// Retention-bump station on the cavity wall: mid-height of the liner's
+// component-pocket zone, where the liner wall can flex inward when the bump
+// rides the face and snaps into the dimple.
+snub_z = (comp_floor_z + rim_top_z) / 2;
 
 // Witness-mark ring sits on the seam between enclosure wall and liner wall.
 witness_outer_w = liner_outer_w + witness_ring_w;
@@ -327,10 +330,10 @@ module led_window_cut() {
 // ---------------------------------------------------------------------------
 // Snub recesses + witness mark
 // ---------------------------------------------------------------------------
-module snub_dimple_cuts() {
+module ret_dimple_cuts() {
     for (s = [1, -1])
-        translate([s * (cavity_w / 2 + tpu_snub_dimple_r - tpu_snub_dimple_depth), 0, snub_z])
-            sphere(r = tpu_snub_dimple_r);
+        translate([s * (cavity_w / 2 + tpu_ret_dimple_r - tpu_ret_dimple_depth), 0, snub_z])
+            sphere(r = tpu_ret_dimple_r);
 }
 
 module witness_ring_solid() {
@@ -359,7 +362,7 @@ module housing() {
             button_hole_cut();
             usb_window_cut();
             led_window_cut();
-            snub_dimple_cuts();
+            ret_dimple_cuts();
             witness_ring_solid();
         }
     }
