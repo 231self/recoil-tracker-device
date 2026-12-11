@@ -87,7 +87,7 @@ battery_pocket_clear = 0.3;// TODO(measure): LiPo clearance in its pocket [ASSUM
 foam_t             = 1.0;  // TODO(measure): battery foam thickness, top and bottom [ASSUMED 1.0 mm]
 wire_slot_w        = 4.0;  // TODO(measure): battery-wire slot through the liner partition [ASSUMED 4 mm] (JST position unknown)
 wire_slot_x        = 6.0;  // TODO(measure): wire slot centre, lateral [ASSUMED 6 mm]
-wire_slot_y        = -10.0;// TODO(measure): wire slot slot centre, fore/aft [ASSUMED -10 mm]
+wire_slot_y        = -10.0;// TODO(measure): wire slot centre, fore/aft [ASSUMED -10 mm]
 
 // --- fits and structure ----------------------------------------------------
 tpu_fit           = 0.15; // TODO(measure): liner-to-cavity clearance [ASSUMED 0.15 mm]
