@@ -44,15 +44,17 @@ module board_snubs() {
 }
 
 // ---------------------------------------------------------------------------
-// Retention bumps: engage the dimples in the cavity walls. Protrusion past
-// the liner's outer face is tpu_ret_protr (0.15 mm into the 0.4 mm dimple
-// past the fit gap), so the bump rides up the wall face, compresses, and
-// snaps into the dimple — the wall flexes inward into the component pocket.
+// Retention bumps: engage the dimples in the +X cavity wall. Protrusion past
+// the liner's outer face is tpu_ret_protr (0.15 mm past the fit gap into the
+// 0.4 mm dimple), so the bump rides up the wall face, compresses, and snaps
+// into the dimple: the liner wall flexes inward into the component pocket.
+// Both bumps live on the +X face; in print orientation that face is up, so
+// nothing protrudes from the bed-side face.
 // ---------------------------------------------------------------------------
 module retention_bumps() {
     bump_x = liner_outer_w / 2 - (tpu_snub_r - tpu_ret_protr);
-    for (s = [1, -1])
-        translate([s * bump_x, 0, snub_z])
+    for (y = [ret_bump_y, -ret_bump_y])
+        translate([bump_x, y, snub_z])
             sphere(r = tpu_snub_r);
 }
 

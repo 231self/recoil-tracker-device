@@ -93,8 +93,8 @@ wire_slot_y        = -10.0;// TODO(measure): wire slot slot centre, fore/aft [AS
 tpu_fit           = 0.15; // TODO(measure): liner-to-cavity clearance [ASSUMED 0.15 mm]
 board_slot_clear  = 0.3;  // TODO(measure): board clearance in the liner opening [ASSUMED 0.3 mm]
 board_end_clear   = 1.5;  // TODO(measure): board clearance per end of the cavity [ASSUMED 1.5 mm]
-tpu_snub_r        = 0.9;  // board-snub sphere radius on the liner rim [ASSUMED 0.9 mm]
-tpu_snub_embed    = 0.3;  // board-snub sphere centre inside the liner rim wall -> 0.6 mm protrusion [ASSUMED 0.3 mm]
+tpu_snub_r        = 0.8;  // board-snub sphere radius on the liner rim [ASSUMED 0.8 mm]
+tpu_snub_embed    = 0.2;  // board-snub sphere centre behind the rim inner face -> 0.6 mm protrusion; keeps the sphere inside the 1.05 mm end wall [ASSUMED 0.2 mm]
 tpu_ret_protr     = 0.15; // liner retention-bump protrusion past the liner outer face [ASSUMED 0.15 mm]
 tpu_ret_dimple_r  = 2.25; // matching dimple sphere radius in the cavity wall [ASSUMED 2.25 mm]
 tpu_ret_dimple_depth = 0.4; // dimple depth into the cavity wall [ASSUMED 0.4 mm]
@@ -111,6 +111,7 @@ pocket_depth      = 0.8;  // insert retention pocket depth; the insert stands pr
 shoulder_side_clear = 0.15; // nominal board side clearance at the datum shoulder
 witness_ring_w    = 1.2;  // witness-mark groove width across the liner/enclosure seam
 witness_depth     = 0.6;  // witness-mark groove depth
+ret_bump_y        = 10.0; // retention-bump station along Y (two bumps on +X resist pull-out)
 enclosure_r       = 3.0;  // enclosure corner radius (print-friendly)
 cavity_r          = 2.0;  // cavity corner radius
 
@@ -330,9 +331,14 @@ module led_window_cut() {
 // ---------------------------------------------------------------------------
 // Snub recesses + witness mark
 // ---------------------------------------------------------------------------
+// Retention dimples in the +X cavity wall only: in print orientation that
+// wall faces up, so the dimple prints as an open dish (no trapped void, no
+// bed-side bump). Centre sits in the cavity so the sphere cuts a cap of
+// tpu_ret_dimple_depth into the face.
 module ret_dimple_cuts() {
-    for (s = [1, -1])
-        translate([s * (cavity_w / 2 + tpu_ret_dimple_r - tpu_ret_dimple_depth), 0, snub_z])
+    cx = cavity_w / 2 - (tpu_ret_dimple_r - tpu_ret_dimple_depth);
+    for (y = [ret_bump_y, -ret_bump_y])
+        translate([cx, y, snub_z])
             sphere(r = tpu_ret_dimple_r);
 }
 
