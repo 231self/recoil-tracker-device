@@ -9,7 +9,7 @@ jobs:
   build-firmware:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -44,7 +44,7 @@ jobs:
   renode-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -98,7 +98,7 @@ jobs:
   openspec-validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate OpenSpec changes
         run: |
