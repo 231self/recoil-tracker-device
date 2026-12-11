@@ -26,7 +26,7 @@
 ## 4. Repository setup
 
 - [x] 4.1 Create the public device repository (`recoil-tracker-device`) and move `nano-serial-check` into it.
-- [ ] 4.2 Implement the tracker sync contract as versioned protocol artifacts in this repository (wire format, label enum, timestamp epoch) that firmware emits, and land firmware work under it.
+- [x] 4.2 Implement the tracker sync contract as versioned protocol artifacts in this repository (wire format, label enum, timestamp epoch) that firmware emits, and land firmware work under it.
 - [ ] 4.3 Add the housing CAD and Bambu print files as open hardware and verify a clean build/flash path from a fresh clone.
 
 ## 5. CI/CD
