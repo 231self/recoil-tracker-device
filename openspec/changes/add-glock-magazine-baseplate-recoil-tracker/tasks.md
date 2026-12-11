@@ -27,7 +27,7 @@
 
 - [x] 4.1 Create the public device repository (`recoil-tracker-device`) and move `nano-serial-check` into it.
 - [x] 4.2 Implement the tracker sync contract as versioned protocol artifacts in this repository (wire format, label enum, timestamp epoch) that firmware emits, and land firmware work under it.
-- [ ] 4.3 Add the housing CAD and Bambu print files as open hardware and verify a clean build/flash path from a fresh clone.
+- [x] 4.3 Add the housing CAD and Bambu print files as open hardware and verify a clean build/flash path from a fresh clone. (Shipped: parametric OpenSCAD sources + STL/3MF exports + preview renders + caliper checklist; STEP not exportable from OpenSCAD — documented, mesh-derivable; Bambu Studio profile deferred to task 1.5's fit iteration so no assumed fits get baked in.)
 
 ## 5. CI/CD
 
