@@ -22,6 +22,60 @@ jobs:
       - name: Compile nano-serial-check
         run: arduino-cli compile --fqbn arduino:mbed_nano:nano33ble nano-serial-check
 
+  renode-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install Nano 33 BLE core
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:mbed_nano
+
+      - name: Install Renode
+        # Official release tarball from github.com/renode/renode releases;
+        # the Ubuntu apt package often lags behind current releases.
+        run: |
+          version=1.17.1
+          curl -fsSL -o renode.tar.gz \
+            "https://github.com/renode/renode/releases/download/v${version}/renode-${version}.linux-portable.tar.gz"
+          tar -xzf renode.tar.gz
+          echo "$PWD/renode_${version}-portable" >> "$GITHUB_PATH"
+
+      - name: Compile nano-serial-check for Renode
+        run: |
+          arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
+            --build-property 'compiler.cpp.extra_flags=-DNANO_SERIAL_CHECK_RENODE' \
+            --output-dir build/nano-serial-check nano-serial-check
+
+      - name: Run Renode check
+        run: |
+          set -euo pipefail
+          renode --disable-gui --console --plain \
+            -e '$firmware=@build/nano-serial-check/nano-serial-check.ino.elf; include @nano-serial-check/check.resc' \
+            2>&1 | tee renode.log
+          # README acceptance: emulated UART prints LED on, LED off, LED on.
+          grep -q 'LED on' renode.log
+          grep -q 'LED off' renode.log
+          awk '/LED on/{ons++} /LED off/ && ons>=1{offs++} ons>=2 && offs>=1{ok=1} END{exit !ok}' renode.log
+          # ... with LED states True, False, True (check.resc prints these).
+          tr -d '\r' < renode.log | awk '
+            /^True$/  {if (step==0) step=1; else if (step==2) step=3}
+            /^False$/ {if (step==1) step=2}
+            END {exit !(step==3)}'
+
+      - name: Upload build and Renode log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renode-check-debug
+          path: |
+            build/nano-serial-check
+            renode.log
+
   openspec-validate:
     runs-on: ubuntu-latest
     steps:

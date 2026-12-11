@@ -26,6 +26,19 @@ base plate housing.
 - Housing printed on a Bambu Lab printer (X1C/P1S, hardened nozzle) in
   PAHT-CF/PA6-CF or PC blend, TPU shock features.
 
+## Continuous integration
+
+- [`ci.yml`](.github/workflows/ci.yml) — on pushes and pull requests:
+  compiles `nano-serial-check` for the Nano 33 BLE, runs the Renode bench
+  check from [`nano-serial-check/README.md`](nano-serial-check/README.md)
+  (emulated UART must log `LED on`, `LED off`, `LED on` with states
+  `True`, `False`, `True`; the build and Renode log are uploaded when the
+  job fails), and validates OpenSpec changes.
+- [`release.yml`](.github/workflows/release.yml) — on `v*` tag pushes:
+  compiles the firmware to ELF and HEX, extracts the `Unreleased` section
+  of [`CHANGELOG.md`](CHANGELOG.md) as release notes, and publishes a
+  GitHub release with both artifacts.
+
 ## Safety
 
 This is a sensing accessory for data collection. It is not a fire-control

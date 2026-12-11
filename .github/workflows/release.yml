@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install Nano 33 BLE core
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:mbed_nano
+
+      - name: Compile nano-serial-check
+        run: arduino-cli compile --fqbn arduino:mbed_nano:nano33ble --output-dir build/nano-serial-check nano-serial-check
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          # Same extraction pattern as the apps repo release.yml, extended
+          # for this repo's bracketed Keep-a-Changelog heading (## [Unreleased]).
+          awk '/^##[[:space:]]+\[?[Uu]nreleased\]?/{flag=1;next} /^##[[:space:]]/{flag=0} flag' CHANGELOG.md > notes.md
+          if ! [ -s notes.md ]; then
+            echo "See CHANGELOG.md for details." > notes.md
+          fi
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          elf=build/nano-serial-check/nano-serial-check.ino.elf
+          hex=build/nano-serial-check/nano-serial-check.ino.hex
+          test -f "$elf"
+          test -f "$hex"
+          gh release create "$GITHUB_REF_NAME" "$elf" "$hex" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md
