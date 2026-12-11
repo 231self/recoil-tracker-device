@@ -33,7 +33,7 @@ Scheme: `54524bXX-<contractVersion>-4000-8000-54524b53594e`
 UTF-8 JSON:
 
 ```json
-{"deviceId":"…","model":"…","firmware":"…","algorithmVersion":N,"fifoOverflows":N,"discardedChunks":N}
+{"deviceId":"…","model":"…","firmware":"…","algorithmVersion":N,"fifoOverflows":N,"discardedChunks":N,"txStalls":N}
 ```
 
 - `deviceId` — stable per-device identifier (factory-derived, no secrets).
@@ -48,6 +48,10 @@ UTF-8 JSON:
 - `discardedChunks` — running count of chunks the firmware refused to send
   because serialization failed (e.g. a non-finite sample value); such a
   chunk is discarded whole and never transmitted; monotonic for the boot.
+- `txStalls` — running count of record-data fragment sends that stalled
+  inside the BLE stack's TX-credit wait or failed and had to be retried;
+  monotonic for the boot (send progress itself is observable over serial
+  in the heartbeat).
 
 ### 02 session (READ only — the app never writes)
 

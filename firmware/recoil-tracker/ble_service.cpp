@@ -61,9 +61,10 @@ void Service::writeIdentity() {
   snprintf(identity, sizeof identity,
            "{\"deviceId\":\"%s\",\"model\":\"%s\",\"firmware\":\"%s\","
            "\"algorithmVersion\":%ld,\"fifoOverflows\":%lu,"
-           "\"discardedChunks\":%lu}",
+           "\"discardedChunks\":%lu,\"txStalls\":%lu}",
            deviceId_, kDeviceModel, firmware_, (long)algorithmVersion_,
-           (unsigned long)fifoOverflows_, (unsigned long)discardedChunks_);
+           (unsigned long)fifoOverflows_, (unsigned long)discardedChunks_,
+           (unsigned long)txStalls_);
   identityChar_.writeValue(identity);
 }
 
@@ -74,6 +75,7 @@ bool Service::begin(const char* firmwareVersion, const char* sessionId,
   algorithmVersion_ = algorithmVersion;
   fifoOverflows_ = 0;
   discardedChunks_ = 0;
+  txStalls_ = 0;
   writeIdentity();
 
   setSessionId(sessionId);
@@ -180,43 +182,99 @@ void Service::setDiscardedChunks(uint32_t discardedChunks) {
   writeIdentity();
 }
 
-void Service::notifyChunk(const char* json, size_t len, uint32_t chunkIndex) {
+void Service::setTxStalls(uint32_t txStalls) {
+  if (txStalls == txStalls_) return;
+  txStalls_ = txStalls;
+  writeIdentity();
+}
+
+void Service::queueChunk(const char* json, size_t len, uint32_t chunkIndex) {
+  // Starts (or restarts) an async send. The payload pointer must stay
+  // valid until txActive() goes false (chunkBuf is static; the terminal
+  // marker uses a literal).
+  txJson_ = json;
+  txTotal_ = len;
+  txChunkIndex_ = chunkIndex;
+  txOffset_ = 0;
+  txHeaderPending_ = true;
+  txActive_ = true;
+  // First fragment goes out on the next pumpTx() pass.
+  txLastSendUs_ = micros() - txIntervalUs_;
+}
+
+bool Service::sendNextFragment() {
   // protocol/gatt-binding.md record-data framing: the header
   // "#<chunkIndex>|<totalLen>|" shares the first fragment with the first
-  // payload bytes; later fragments are raw continuation bytes. A chunk with
-  // totalLen 0 is the terminal transfer marker.
-  if (!recordsChar_.subscribed()) return;
-
+  // payload bytes; later fragments are raw continuation bytes. A chunk
+  // with totalLen 0 is the terminal transfer marker (header only).
   char fragment[kFragmentBytes + 1];
-  int hlen = snprintf(fragment, sizeof fragment, "#%lu|%lu|",
-                      (unsigned long)chunkIndex, (unsigned long)len);
-  if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) return;
 
-  // First fragment: header + as many payload bytes as fit (<= 20 bytes,
-  // the minimum ATT payload).
-  size_t offset = 0;
-  size_t firstPayload = kFragmentBytes - size_t(hlen);
-  if (firstPayload > len) firstPayload = len;
-  memcpy(fragment + hlen, json, firstPayload);
-  // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with the
-  // CCCD enabled sends the notification (no separate notify() call).
-  recordsChar_.writeValue(static_cast<const void*>(fragment),
-                          size_t(hlen) + firstPayload);
-  offset = firstPayload;
-
-  // Subsequent fragments: raw continuation bytes.
-  while (offset < len) {
-    size_t take = len - offset;
-    if (take > kFragmentBytes) take = kFragmentBytes;
-    recordsChar_.writeValue(static_cast<const void*>(json + offset),
-                            int(take));
-    offset += take;
+  if (txHeaderPending_) {
+    int hlen = snprintf(fragment, sizeof fragment, "#%lu|%lu|",
+                        (unsigned long)txChunkIndex_,
+                        (unsigned long)txTotal_);
+    if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) {
+      txActive_ = false;  // defensive: header can never fit
+      return false;
+    }
+    size_t take = txTotal_ - txOffset_;
+    if (take > kFragmentBytes - size_t(hlen)) {
+      take = kFragmentBytes - size_t(hlen);
+    }
+    memcpy(fragment + hlen, txJson_ + txOffset_, take);
+    // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with
+    // the CCCD enabled sends the notification; 0 means no peer.
+    int written = recordsChar_.writeValue(
+        static_cast<const void*>(fragment), int(size_t(hlen) + take));
+    if (written <= 0) return false;
+    txOffset_ += take;
+    txHeaderPending_ = false;
+    return true;
   }
 
-  // NOTE: a large chunk notifies from loop() for the whole blast; the
-  // capture FIFO can overrun while the loop is busy here (counted as
-  // fifoOverflows in identity). Post-session bulk sync (OpenSpec task 2.4)
-  // is the fix — sync while capture is stopped.
+  size_t take = txTotal_ - txOffset_;
+  if (take > kFragmentBytes) take = kFragmentBytes;
+  int written = recordsChar_.writeValue(
+      static_cast<const void*>(txJson_ + txOffset_), int(take));
+  if (written <= 0) return false;
+  txOffset_ += take;
+  return true;
+}
+
+void Service::pumpTx() {
+  // Yield-and-continue: at most ONE fragment per loop pass, paced by
+  // txIntervalUs_, so the capture drain / heartbeat / control handling
+  // keep running during a multi-second transfer and the BLE stack's TX
+  // credit pool (HCI.sendAclPkt busy-waits when exhausted) never empties.
+  if (!txActive_) return;
+  if (!BLE.connected() || !recordsChar_.subscribed()) return;  // pause, offset kept
+  uint32_t now = micros();
+  if (now - txLastSendUs_ < txIntervalUs_) return;
+
+  uint32_t t0 = micros();
+  bool sent = sendNextFragment();
+  uint32_t dt = micros() - t0;
+  txLastSendUs_ = micros();
+
+  if (!sent) {
+    txStalls_++;  // peer vanished mid-send; retry the same offset next pass
+    return;
+  }
+  if (dt >= kTxStallThresholdUs) {
+    // The send blocked inside the library's TX-credit wait — back off.
+    txStalls_++;
+    txIntervalUs_ *= 2;
+    if (txIntervalUs_ > kTxMaxIntervalUs) txIntervalUs_ = kTxMaxIntervalUs;
+    txFastStreak_ = 0;
+  } else if (++txFastStreak_ >= kTxFastShrinkStreak) {
+    txIntervalUs_ /= 2;
+    if (txIntervalUs_ < kTxMinIntervalUs) txIntervalUs_ = kTxMinIntervalUs;
+    txFastStreak_ = 0;
+  }
+
+  if (!txHeaderPending_ && txOffset_ >= txTotal_) {
+    txActive_ = false;  // whole chunk queued (awaiting SyncAck)
+  }
 }
 
 }  // namespace ble

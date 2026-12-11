@@ -34,6 +34,17 @@ static const char kControlCharUuid[] = "54524b05-0001-4000-8000-54524b53594e";
 static const char kDeviceLocalName[] = "RecoilTracker";
 static const char kDeviceModel[] = "Nano 33 BLE Sense Rev2";
 
+// Fragment pacing (mid-send stall fix): ArduinoBLE's notify path busy-
+// waits for TX credits inside HCI.sendAclPkt (while (_pendingPkt >=
+// _maxPkt) poll()), so a back-to-back fragment blast wedges the whole
+// loop. Sends are therefore paced adaptively: back off when a send blocks,
+// speed up when sends are fast.
+static constexpr uint32_t kTxInitialIntervalUs = 30000;  // conservative start
+static constexpr uint32_t kTxMinIntervalUs = 5000;       // never faster
+static constexpr uint32_t kTxMaxIntervalUs = 100000;     // backoff cap
+static constexpr uint32_t kTxStallThresholdUs = 5000;    // send blocked >= 5 ms
+static constexpr uint32_t kTxFastShrinkStreak = 32;      // fast sends before speed-up
+
 // Minimum ATT payload (MTU 23 - 3 header bytes) used for record-data
 // fragments; larger negotiated MTUs may carry larger fragments, but 20
 // bytes always works and this firmware cannot query the negotiated MTU.
@@ -72,11 +83,19 @@ class Service {
   // Updates identity's diagnostic counters (monotonic per boot).
   void setFifoOverflows(uint32_t fifoOverflows);
   void setDiscardedChunks(uint32_t discardedChunks);
+  void setTxStalls(uint32_t txStalls);
 
-  // Fragments one SyncChunk JSON (or the terminal marker when len == 0)
-  // per protocol/gatt-binding.md: header "#<chunkIndex>|<totalLen>|"
-  // immediately followed by payload bytes in the first fragment.
-  void notifyChunk(const char* json, size_t len, uint32_t chunkIndex);
+  // Starts an async, paced send of one SyncChunk JSON (or the terminal
+  // marker when len == 0) per protocol/gatt-binding.md: header
+  // "#<chunkIndex>|<totalLen>|" immediately followed by payload bytes in
+  // the first fragment. pumpTx() then transmits at most ONE fragment per
+  // call and resumes where it left off — no resume command is needed
+  // mid-send (resume stays for true disconnect recovery).
+  void queueChunk(const char* json, size_t len, uint32_t chunkIndex);
+  void pumpTx();  // call every loop pass
+  bool txActive() const { return txActive_; }
+  size_t txProgress() const { return txOffset_; }  // payload bytes sent
+  uint32_t txStalls() const { return txStalls_; }
 
   // Pops the parsed control command, if any.
   bool takeCommand(ControlCommand& out);
@@ -84,12 +103,25 @@ class Service {
  private:
   bool parseControl(const char* json, size_t len, ControlCommand& out);
   void writeIdentity();
+  bool sendNextFragment();  // one fragment; false = nothing sent (retry)
 
   char deviceId_[17] = {};   // 16 hex chars + NUL (FICR DEVICEID)
   char firmware_[32] = {};
   int32_t algorithmVersion_ = 0;
   uint32_t fifoOverflows_ = 0;
   uint32_t discardedChunks_ = 0;
+  uint32_t txStalls_ = 0;  // sends that blocked in the BLE stack or failed
+
+  // Async fragment-send state (see queueChunk/pumpTx).
+  const char* txJson_ = nullptr;
+  size_t txTotal_ = 0;
+  size_t txOffset_ = 0;
+  uint32_t txChunkIndex_ = 0;
+  bool txActive_ = false;
+  bool txHeaderPending_ = true;
+  uint32_t txIntervalUs_ = kTxInitialIntervalUs;
+  uint32_t txLastSendUs_ = 0;
+  uint32_t txFastStreak_ = 0;
 
   BLEService service_{kServiceUuid};
   BLEStringCharacteristic identityChar_{kIdentityCharUuid, BLERead, 256};

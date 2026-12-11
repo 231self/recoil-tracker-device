@@ -38,7 +38,8 @@ static char chunkBuf[32768];
 static size_t chunkBufLen = 0;  // exact serialized length (never strlen)
 static bool chunkInFlight = false;
 static uint32_t chunkInFlightIndex = 0;
-static bool anyChunkSent = false;  // terminal marker sent at session stop
+static bool anyChunkSent = false;      // any chunk sent this session
+static bool terminalMarkerPending = false;  // queued once the send drains
 static uint32_t discardedChunks = 0;     // failed serialization -> identity
 static uint32_t nonFiniteDroppedAtBoundary = 0;  // belt at ring->segmenter
 
@@ -51,7 +52,7 @@ static const char kEmptyListHash[] =
 
 static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
   if (bleService.connected()) {
-    bleService.notifyChunk(json, len, index);
+    bleService.queueChunk(json, len, index);  // paced async send (pumpTx)
   } else {
     Serial.print("chunk (offline) index=");
     Serial.print(index);
@@ -98,7 +99,11 @@ static void stopSession() {
   // Terminal transfer marker: a chunk with totalLen 0 (gatt-binding.md),
   // sent after at least one chunk has been transferred.
   if (anyChunkSent) {
-    notifyOrLogChunk("", 0, chunkSeq);
+    if (bleService.txActive()) {
+      terminalMarkerPending = true;  // marker follows the last fragment
+    } else {
+      notifyOrLogChunk("", 0, chunkSeq);
+    }
     anyChunkSent = false;
   }
   Serial.println("session stop");
@@ -232,6 +237,14 @@ void loop() {
     }
   }
 
+  // Transmit at most one record-data fragment this pass (resumes where it
+  // left off — no resume command needed mid-send).
+  bleService.pumpTx();
+  if (terminalMarkerPending && !bleService.txActive()) {
+    terminalMarkerPending = false;
+    notifyOrLogChunk("", 0, chunkSeq);
+  }
+
   // Capture -> ring buffer -> segmenter -> chunk framing.
   imuCapture.poll();
   ImuCapture::Sample sample;
@@ -284,10 +297,17 @@ void loop() {
     Serial.print(imuCapture.nonFiniteDropped() + nonFiniteDroppedAtBoundary);
     Serial.print(" discChunks=");
     Serial.print(discardedChunks);
+    Serial.print(" tx=");
+    Serial.print(bleService.txProgress());
+    Serial.print("/");
+    Serial.print(bleService.txActive() ? "sending" : "idle");
+    Serial.print(" txStalls=");
+    Serial.print(bleService.txStalls());
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
     bleService.setFifoOverflows(imuCapture.fifoOverflows());  // identity
     bleService.setDiscardedChunks(discardedChunks);           // identity
+    bleService.setTxStalls(bleService.txStalls());            // identity
   }
 
   delay(1);

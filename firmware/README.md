@@ -18,7 +18,7 @@ BLE streaming of the **tracker sync contract** (`protocol/`, contractVersion
 
 | # | Characteristic | UUID | Properties | Payload |
 |---|----------------|------|------------|---------|
-| 01 | identity | `54524b01-0001-4000-8000-54524b53594e` | READ | `{"deviceId":"…","model":"Nano 33 BLE Sense Rev2","firmware":"0.2.0-dev","algorithmVersion":1,"fifoOverflows":N,"discardedChunks":N}` |
+| 01 | identity | `54524b01-0001-4000-8000-54524b53594e` | READ | `{"deviceId":"…","model":"Nano 33 BLE Sense Rev2","firmware":"0.2.0-dev","algorithmVersion":1,"fifoOverflows":N,"discardedChunks":N,"txStalls":N}` |
 | 02 | session | `54524b02-0001-4000-8000-54524b53594e` | READ (never written by the app) | `{"sessionId":"s-…"}` |
 | 03 | record-summary | `54524b03-0001-4000-8000-54524b53594e` | READ | ASCII `"<recordCount>:<contentHash>"` — the device's claimed session totals |
 | 04 | record-data | `54524b04-0001-4000-8000-54524b53594e` | NOTIFY | fragmented `SyncChunk` JSON (below) |
@@ -51,9 +51,19 @@ control. Fragments are ≤ 20 bytes (minimum ATT payload, MTU 23 − 3), so the
 framing works at the default MTU; a negotiated MTU may carry larger
 fragments (header always first). The **terminal transfer marker** is a
 chunk with `totalLen` 0 (`#<chunkIndex>|0|`), sent when the session stops
-after at least one chunk has been transferred. The JSON never contains a
-leading `#` outside strings and generated ids are `[A-Za-z0-9_-]`, so a
-notification starting with `#` is unambiguously a header.
+after at least one chunk has been transferred (deferred until any in-flight
+send finishes). The JSON never contains a leading `#` outside strings and
+generated ids are `[A-Za-z0-9_-]`, so a notification starting with `#` is
+unambiguously a header.
+
+Sends are **paced and asynchronous** (`queueChunk` + `pumpTx`): at most
+one fragment goes out per loop pass after an adaptive interval (starts at
+30 ms, backs off when a send blocks in the BLE stack, speeds up to a 5 ms
+floor when sends are fast), and the send offset is retained across passes —
+a transfer resumes by itself and never needs a resume command mid-send
+(resume stays for true disconnect recovery). Blocked/failed sends are
+counted in identity's `txStalls`; current progress prints in the heartbeat
+(`tx=<bytes>/<state>`).
 
 ### Record-summary semantics
 
@@ -152,7 +162,7 @@ The firmware also runs the empty-list hash self-check at boot
 |------|-------|--------|
 | `arduino-cli compile` (this sketch) | CI `build-firmware`, run locally | codegen/link for the real target |
 | `arduino-cli compile nano-serial-check` | CI `build-firmware`, `renode-check` | unchanged baseline sketch |
-| `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash (host) |
+| `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash, non-finite discard, sanitize/clamp, stamp monotonicity (host) |
 | Renode bench check | CI `renode-check` | **`nano-serial-check` only** — emulated UART/LED boot smoke |
 | `protocol/validate.sh` | run locally (python3 + shasum) | golden hashes recompute byte-exactly |
 
@@ -184,12 +194,18 @@ once a board is available.
   stay visible in identity/heartbeat; **the real cure is the task-2.4
   drain/bulk path** (sync while capture is stopped, so the FIFO cannot
   overrun during transfer).
-- **Notify blast blocking:** fragmenting a large chunk runs in `loop()`;
-  while the blast runs, capture drains stall and the BMI270 FIFO can
-  overrun — inferred gaps are counted as `fifoOverflows` in identity (the
-  heartbeat's `dropped` only counts ring-buffer overflow, which happens
-  later). The fix is the post-session bulk path (task 2.4): sync while
-  capture is stopped.
+- **Mid-send stall (root cause of a stalled transfer seen in live
+  testing):** ArduinoBLE's notify path calls `HCI.sendAclPkt`, which
+  busy-waits for TX credits (`while (_pendingPkt >= _maxPkt) poll();`) and
+  ignores the transport write result — blasting all fragments back-to-back
+  exhausted the credit pool and wedged the whole loop inside `writeValue`
+  (no capture drain → `fifoOverflows` spike, no heartbeat, no control).
+  Fixed by the paced async pump above: one fragment per loop pass with
+  adaptive pacing keeps the credit pool from emptying, so capture,
+  heartbeat, and control keep running for the whole transfer; blocked sends
+  surface in `txStalls`. Long transfers still share the loop with live
+  capture — the task-2.4 post-session bulk path remains the clean long-term
+  answer for multi-chunk sync.
 - No calibration yet (task 2.5): samples are board-frame, not bore-frame.
 - RAM: ~132 KB static of 256 KB (50 %) — chunk buffer (32 KB), ring
   (16 KB), segment store (~8 KB) dominate; all are named constants in the
