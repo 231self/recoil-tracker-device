@@ -8,8 +8,10 @@ base plate housing.
 
 - `nano-serial-check/` — Arduino bench sketch and Renode check for the
   Nano 33 BLE Sense Rev2.
-- Firmware for the tracker (capture, segmentation, recoil/non-recoil
-  labeling) — coming with implementation.
+- `firmware/recoil-tracker/` — tracker firmware: 1.6 kHz BMI270 capture,
+  segmentation into contract records, SHA-256 contentHash framing, and the
+  BLE GATT service that emits sync-contract chunks (build instructions and
+  GATT UUIDs in [`firmware/README.md`](firmware/README.md)).
 - The **tracker sync contract** — the normative, versioned wire protocol
   shared with the apps (session identity, envelope, timestamps, label enum,
   provenance stamps). Owned here because firmware emits it; the private apps
@@ -29,7 +31,9 @@ base plate housing.
 ## Continuous integration
 
 - [`ci.yml`](.github/workflows/ci.yml) — on pushes and pull requests:
-  compiles `nano-serial-check` for the Nano 33 BLE, runs the Renode bench
+  compiles `nano-serial-check` and `firmware/recoil-tracker` for the Nano 33
+  BLE, runs the contract golden cross-check (firmware encoder vs
+  `protocol/golden/`), runs the Renode bench
   check from [`nano-serial-check/README.md`](nano-serial-check/README.md)
   (emulated UART must log `LED on`, `LED off`, `LED on` with states
   `True`, `False`, `True`; the build and Renode log are uploaded when the

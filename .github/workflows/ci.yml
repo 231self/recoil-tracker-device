@@ -19,8 +19,26 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install arduino:mbed_nano
 
+      - name: Install tracker firmware libraries
+        run: arduino-cli lib install ArduinoBLE Arduino_BMI270_BMM150
+
       - name: Compile nano-serial-check
         run: arduino-cli compile --fqbn arduino:mbed_nano:nano33ble nano-serial-check
+
+      - name: Compile recoil-tracker
+        run: arduino-cli compile --fqbn arduino:mbed_nano:nano33ble firmware/recoil-tracker
+
+      - name: Contract golden cross-check (host)
+        # Firmware encoder + SHA-256 must reproduce the golden vectors in
+        # protocol/golden/ byte-for-byte (cross-language acceptance test).
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/contract_golden_test.cpp \
+            firmware/recoil-tracker/contract_framing.cpp \
+            firmware/recoil-tracker/sha256.cpp \
+            -o build/contract_golden_test
+          ./build/contract_golden_test protocol/golden
 
   renode-check:
     runs-on: ubuntu-latest

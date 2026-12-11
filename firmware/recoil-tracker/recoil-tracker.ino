@@ -2,57 +2,49 @@
 //
 // Capture: 1600 Hz accel+gyro FIFO (imu_capture), drained into a ring
 // buffer of raw SI samples (m/s^2, rad/s) per protocol/README.md.
+// Segmentation: onset-detection stub producing recoil/unknown
+// SegmentRecords (segmentation.h — tuning is OpenSpec task 2.2).
 // Framing: SegmentRecord/SyncChunk canonical JSON + SHA-256 contentHash
 // (contract_framing), byte-compatible with protocol/golden/.
-// BLE: GATT service emitting SyncChunk JSON (ble_service), UUIDs in
+// BLE: GATT service streaming SyncChunk JSON (ble_service), UUIDs in
 // firmware/README.md.
 //
 // Build: arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
 //           firmware/recoil-tracker
 #include <Arduino.h>
 
+#include "ble_service.h"
 #include "contract_framing.h"
 #include "imu_capture.h"
-
-#ifndef RECOIL_TRACKER_RENODE
-#include "ble_service.h"
-#endif
-
-#ifdef RECOIL_TRACKER_RENODE
-// Renode maps the nRF52840 UART (sysbus.uart0) — USB serial is not
-// emulated (same routing as nano-serial-check).
-auto& console = Serial1;
-#else
-auto& console = Serial;
-#endif
+#include "segmentation.h"
 
 static const char kFirmwareVersion[] = "0.2.0-dev";
 
-static ImuCapture capture;
-#ifndef RECOIL_TRACKER_RENODE
+static ImuCapture imuCapture;
 static ble::Service bleService;
-#endif
+static capture::Segmenter segmenter;
 
 // Session lifecycle: monotonic ms since session start is the contract
 // timestamp domain (protocol README "Timestamps, epoch, clock domain").
 static char sessionId[32];
 static uint32_t sessionStartMs = 0;
 static bool sessionActive = false;
-static uint32_t segmentSeq = 0;    // next segment id: s<segmentSeq>
-static uint32_t chunkSeq = 0;      // next chunk index to build
+static uint32_t chunkSeq = 0;        // next chunk index to build
+static uint32_t droppedSegments = 0;  // completed but blocked by an unacked chunk
 
-// In-flight chunk: buffered until the app acks it (SyncAck), so transfer
-// resumes exactly once after a disconnect (sync-contract spec).
-static char chunkBuf[16384];
+// In-flight chunk: serialized once, buffered until the app acks it
+// (SyncAck), so transfer resumes exactly once after a disconnect.
+static char chunkBuf[32768];
 static bool chunkInFlight = false;
 static uint32_t chunkInFlightIndex = 0;
 
 static void startSession() {
   sessionStartMs = millis();
   sessionActive = true;
-  segmentSeq = 0;
   chunkSeq = 0;
   chunkInFlight = false;
+  capture::SegmenterConfig segConfig;
+  segmenter.reset(segConfig);
   // Session id: session-start ms + boot-random suffix so ids are unique
   // across reboots without an RTC. Seed from the nRF52840 FICR DEVICEID[0]
   // (read-only factory register at 0x10000060, Nordic PS).
@@ -63,19 +55,53 @@ static void startSession() {
     seeded = true;
   }
   snprintf(sessionId, sizeof sessionId, "s-%08lx-%04x",
-           (unsigned long)sessionStartMs,
-           (unsigned)(random() & 0xffff));
-#ifndef RECOIL_TRACKER_RENODE
+           (unsigned long)sessionStartMs, (unsigned)(random() & 0xffff));
   bleService.setSessionRecord(sessionId);
-#endif
-  capture.begin(sessionStartMs);
-  console.print("session start ");
-  console.println(sessionId);
+  imuCapture.begin(sessionStartMs);
+  Serial.print("session start ");
+  Serial.println(sessionId);
 }
 
 static void stopSession() {
   sessionActive = false;
-  console.println("session stop");
+  Serial.println("session stop");
+}
+
+static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
+  if (bleService.connected()) {
+    bleService.notifyChunk(json, len, index);
+  } else {
+    Serial.print("chunk (offline) index=");
+    Serial.print(index);
+    Serial.print(" bytes=");
+    Serial.println(len);
+  }
+}
+
+// Serialize + hash one segment as a single-record chunk and hand it to the
+// BLE layer; stays in flight until the app acks it.
+static void emitSegment(const contract::SegmentRecord& seg) {
+  if (chunkInFlight) {
+    // Skeleton flow control: one unacked chunk at a time. Full record
+    // buffering until ack (multi-hour lossless sync) is OpenSpec task 2.4.
+    droppedSegments++;
+    Serial.println("segment dropped (chunk in flight)");
+    return;
+  }
+  contract::SyncChunk chunk;
+  chunk.sessionId = sessionId;
+  chunk.chunkIndex = int32_t(chunkSeq);
+  chunk.segments = &seg;
+  chunk.segmentCount = 1;
+
+  int len = contract::serializeChunk(chunk, chunkBuf, sizeof chunkBuf);
+  if (len < 0) {
+    Serial.println("segment dropped (chunk buffer overflow)");
+    return;
+  }
+  chunkInFlight = true;
+  chunkInFlightIndex = chunkSeq;
+  notifyOrLogChunk(chunkBuf, size_t(len), chunkInFlightIndex);
 }
 
 // Empty-chunk contract self-check: SHA-256 of the canonical empty segments
@@ -89,34 +115,31 @@ static bool runEmptyListSelfCheck() {
   static const char kExpected[] =
       "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
   bool ok = strcmp(hash, kExpected) == 0;
-  console.print(ok ? "SELF_CHECK_OK empty-list " : "SELF_CHECK_FAIL empty-list ");
-  console.println(hash);
+  Serial.print(ok ? "SELF_CHECK_OK empty-list " : "SELF_CHECK_FAIL empty-list ");
+  Serial.println(hash);
   return ok;
 }
 
 void setup() {
-  console.begin(115200);
-  console.print("recoil-tracker firmware ");
-  console.print(kFirmwareVersion);
-  console.print(" contract ");
-  console.println(contract::kContractVersion);
+  Serial.begin(115200);
+  Serial.print("recoil-tracker firmware ");
+  Serial.print(kFirmwareVersion);
+  Serial.print(" contract ");
+  Serial.println(contract::kContractVersion);
 
   runEmptyListSelfCheck();
 
   startSession();
 
-#ifndef RECOIL_TRACKER_RENODE
   if (!bleService.begin(kFirmwareVersion, sessionId)) {
-    console.println("BLE init failed");
+    Serial.println("BLE init failed");
   } else {
-    console.print("BLE advertising as ");
-    console.println(ble::kDeviceLocalName);
+    Serial.print("BLE advertising as ");
+    Serial.println(ble::kDeviceLocalName);
   }
-#endif
 }
 
 void loop() {
-#ifndef RECOIL_TRACKER_RENODE
   bleService.poll();
 
   ble::ControlCommand cmd;
@@ -128,13 +151,21 @@ void loop() {
         if (chunkInFlight && cmd.chunkIndex == int32_t(chunkInFlightIndex)) {
           chunkInFlight = false;
           chunkSeq++;
-          console.print("ack chunk ");
-          console.println(chunkInFlightIndex);
+          Serial.print("ack chunk ");
+          Serial.println(chunkInFlightIndex);
         }
         break;
       case Type::Resume:
-        console.print("resume from chunk ");
-        console.println(cmd.chunkIndex);
+        // Resume-from-index: re-send the retained in-flight chunk when the
+        // app asks for it (chunks already acked are gone in this skeleton).
+        if (chunkInFlight && cmd.chunkIndex == int32_t(chunkInFlightIndex)) {
+          notifyOrLogChunk(chunkBuf, strlen(chunkBuf), chunkInFlightIndex);
+          Serial.print("resume resent chunk ");
+          Serial.println(chunkInFlightIndex);
+        } else {
+          Serial.print("resume ignored for chunk ");
+          Serial.println(cmd.chunkIndex);
+        }
         break;
       case Type::SessionStart:
         startSession();
@@ -146,40 +177,44 @@ void loop() {
         break;
     }
   }
-#endif
 
-  // Capture: drain FIFO into the ring buffer.
-  capture.poll();
+  // Capture -> ring buffer -> segmenter -> chunk framing.
+  imuCapture.poll();
   ImuCapture::Sample sample;
   size_t drained = 0;
-  while (capture.pop(sample)) {
+  while (imuCapture.pop(sample)) {
     drained++;
+    if (!sessionActive) continue;
+    contract::SegmentRecord seg;
+    if (segmenter.push(sample, seg)) {
+      emitSegment(seg);
+    }
   }
 
   static uint32_t lastHeartbeatMs = 0;
   uint32_t now = millis();
   if (now - lastHeartbeatMs >= 5000) {
     lastHeartbeatMs = now;
-    // Exercise the full envelope path with a legal empty chunk (empty
-    // chunks are legal and still hash — sync-contract.schema.json).
-    contract::SyncChunk empty{sessionId, int32_t(chunkSeq), nullptr, 0};
-    int chunkLen = contract::serializeChunk(empty, chunkBuf, sizeof chunkBuf);
-    console.print("heartbeat session=");
-    console.print(sessionId);
-    console.print(" active=");
-    console.print(sessionActive ? 1 : 0);
-    console.print(" drained=");
-    console.print(drained);
-    console.print(" ring=");
-    console.print(capture.available());
-    console.print(" dropped=");
-    console.print(capture.droppedSamples());
-    console.print(" saturated=");
-    console.print(capture.saturatedSamples());
-    console.print(" chunkBytes=");
-    console.print(chunkLen);
-    console.print(" imu=");
-    console.println(capture.hardwareOk() ? "ok" : "FAIL");
+    Serial.print("heartbeat session=");
+    Serial.print(sessionId);
+    Serial.print(" active=");
+    Serial.print(sessionActive ? 1 : 0);
+    Serial.print(" drained=");
+    Serial.print(drained);
+    Serial.print(" ring=");
+    Serial.print(imuCapture.available());
+    Serial.print(" dropped=");
+    Serial.print(imuCapture.droppedSamples());
+    Serial.print(" saturated=");
+    Serial.print(imuCapture.saturatedSamples());
+    Serial.print(" segments=");
+    Serial.print(segmenter.segmentsEmitted());
+    Serial.print(" segDropped=");
+    Serial.print(droppedSegments);
+    Serial.print(" chunk=");
+    Serial.print(chunkInFlight ? "inflight" : "idle");
+    Serial.print(" imu=");
+    Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
   }
 
   delay(1);

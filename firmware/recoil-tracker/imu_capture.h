@@ -16,8 +16,9 @@
 
 class ImuCapture {
  public:
-  // Ring capacity: 1024 samples = 640 ms at 1600 Hz (~32 KB RAM).
-  static constexpr size_t kRingCapacity = 1024;
+  // Ring capacity: 512 samples = 320 ms at 1600 Hz (~16 KB RAM). The ring
+  // only has to cover loop stalls (BLE notifies), not whole events.
+  static constexpr size_t kRingCapacity = 512;
   static constexpr float kSampleRateHz = 1600.0f;
   static constexpr uint8_t kFifoBatchSize = 8;  // library watermark batch
 
