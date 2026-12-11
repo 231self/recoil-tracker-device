@@ -7,9 +7,9 @@
 // unchanged).
 //
 // Build (from the repo root):
-//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
-//     firmware/host-tests/contract_golden_test.cpp \
-//     firmware/recoil-tracker/contract_framing.cpp \
+//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker 
+//     firmware/host-tests/contract_golden_test.cpp 
+//     firmware/recoil-tracker/contract_framing.cpp 
 //     firmware/recoil-tracker/sha256.cpp -o build/contract_golden_test
 //   ./build/contract_golden_test [protocol/golden]
 // Exit 0 = all checks pass.
