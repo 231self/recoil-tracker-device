@@ -220,6 +220,22 @@ void testChunkFileBytes(const char* goldenDir) {
 
 }  // namespace
 
+// The record-summary claim hashes the session's segments array exactly
+// like a chunk preimage: for a one-segment session it must equal the pinned
+// golden hash (protocol/gatt-binding.md record-summary semantics).
+void testSessionRecordHash() {
+  contract::SegmentRecord seg = makeGoldenSegment();
+  rt::Sha256 ctx;
+  ctx.init();
+  ctx.update(reinterpret_cast<const uint8_t*>("["), 1);
+  contract::updateSessionRecordHash(ctx, seg);
+  ctx.update(reinterpret_cast<const uint8_t*>("]"), 1);
+  char hex[65];
+  rt::sha256HexFinal(ctx, hex);
+  check(strcmp(hex, kGoldenSegmentHash) == 0,
+        "record-summary session hash == golden contentHash (1 segment)", hex);
+}
+
 int main(int argc, char** argv) {
   const char* goldenDir = argc > 1 ? argv[1] : nullptr;
 
@@ -228,6 +244,7 @@ int main(int argc, char** argv) {
   testEmptyList();
   testChunkEnvelope();
   testChunkFileBytes(goldenDir);
+  testSessionRecordHash();
 
   if (failures == 0) {
     std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);

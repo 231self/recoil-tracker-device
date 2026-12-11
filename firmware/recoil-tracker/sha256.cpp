@@ -123,10 +123,7 @@ void Sha256::final(uint8_t out[32]) {
   }
 }
 
-void sha256Hex(const uint8_t* data, size_t len, char outHex[65]) {
-  Sha256 ctx;
-  ctx.init();
-  ctx.update(data, len);
+void sha256HexFinal(Sha256& ctx, char outHex[65]) {
   uint8_t digest[32];
   ctx.final(digest);
   static const char kHex[] = "0123456789abcdef";
@@ -135,6 +132,13 @@ void sha256Hex(const uint8_t* data, size_t len, char outHex[65]) {
     outHex[i * 2 + 1] = kHex[digest[i] & 0x0f];
   }
   outHex[64] = '\0';
+}
+
+void sha256Hex(const uint8_t* data, size_t len, char outHex[65]) {
+  Sha256 ctx;
+  ctx.init();
+  ctx.update(data, len);
+  sha256HexFinal(ctx, outHex);
 }
 
 }  // namespace rt

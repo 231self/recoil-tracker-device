@@ -66,6 +66,10 @@ void onWatermarkInterrupt() { watermarkFired = true; }
 
 bool saturates(float valueG, float limitG) { return fabsf(valueG) >= limitG; }
 
+// Same gap threshold as segmentation's kMaxSampleGapMs: a forward jump
+// beyond this means samples were lost (FIFO overrun or loop stall).
+constexpr uint32_t kMaxSampleGapMs = 4;
+
 }  // namespace
 
 bool ImuCapture::begin(uint32_t sessionStartMs) {
@@ -74,13 +78,22 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
   dropped_ = saturated_ = 0;
   pendingInBatch_ = poppedInBatch_ = 0;
   watermarkFired = false;
+  lastStampedMs_ = 0;
+  haveStamped_ = false;
+  // fifoOverflows_ and hwStarted_ are boot-lifetime: never reset here.
+  // mbed Thread::start (inside onInterrupt) may only run once, so sensor
+  // init and interrupt arming happen on the first begin() only — session
+  // restarts must not re-run them.
 
-  if (!imu.begin()) {
-    hardwareOk_ = false;
-    return false;
+  if (!hwStarted_) {
+    if (!imu.begin()) {
+      hardwareOk_ = false;
+      return false;
+    }
+    imu.onInterrupt(onWatermarkInterrupt);
+    imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
+    hwStarted_ = true;
   }
-  imu.onInterrupt(onWatermarkInterrupt);
-  imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
   hardwareOk_ = true;
   return true;
 }
@@ -128,7 +141,23 @@ void ImuCapture::push(const float accelG[3], const float gyroDps[3],
   // the newest sample at drain time and space the rest by one sample period
   // (1000/1600 ms = 0.625 ms, expressed as (n*5)/8 ms integer math).
   uint32_t behind = uint32_t(kFifoBatchSize - 1 - poppedInBatch_);
-  uint32_t tMs = uint32_t(nowMs - sessionStartMs_) - (behind * 5u) / 8u;
+  uint32_t elapsed = uint32_t(nowMs - sessionStartMs_);
+  uint32_t spacing = (behind * 5u) / 8u;
+  uint32_t tMs = elapsed > spacing ? elapsed - spacing : 0;
+
+  // Gap detection: a forward jump past the threshold means the FIFO
+  // overran or the loop stalled (samples lost before the ring). Counted
+  // per boot and exposed as identity's fifoOverflows.
+  if (haveStamped_ && tMs > lastStampedMs_ + kMaxSampleGapMs) {
+    fifoOverflows_++;
+  }
+  // Monotonic guarantee: never stamp a sample before the previous one
+  // (prevents the unsigned-gap wrap in segmentation's gap check).
+  if (haveStamped_ && tMs < lastStampedMs_) {
+    tMs = lastStampedMs_;
+  }
+  lastStampedMs_ = tMs;
+  haveStamped_ = true;
 
   Sample& slot = ring_[uint32_t(head_) % kRingCapacity];
   uint8_t sat = 0;

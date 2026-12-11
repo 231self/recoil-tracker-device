@@ -37,35 +37,14 @@ static uint32_t droppedSegments = 0;  // completed but blocked by an unacked chu
 static char chunkBuf[32768];
 static bool chunkInFlight = false;
 static uint32_t chunkInFlightIndex = 0;
+static bool anyChunkSent = false;  // terminal marker sent at session stop
 
-static void startSession() {
-  sessionStartMs = millis();
-  sessionActive = true;
-  chunkSeq = 0;
-  chunkInFlight = false;
-  capture::SegmenterConfig segConfig;
-  segmenter.reset(segConfig);
-  // Session id: session-start ms + boot-random suffix so ids are unique
-  // across reboots without an RTC. Seed from the nRF52840 FICR DEVICEID[0]
-  // (read-only factory register at 0x10000060, Nordic PS).
-  static bool seeded = false;
-  if (!seeded) {
-    randomSeed(*reinterpret_cast<volatile uint32_t*>(0x10000060UL) ^
-               micros());
-    seeded = true;
-  }
-  snprintf(sessionId, sizeof sessionId, "s-%08lx-%04x",
-           (unsigned long)sessionStartMs, (unsigned)(random() & 0xffff));
-  bleService.setSessionRecord(sessionId);
-  imuCapture.begin(sessionStartMs);
-  Serial.print("session start ");
-  Serial.println(sessionId);
-}
-
-static void stopSession() {
-  sessionActive = false;
-  Serial.println("session stop");
-}
+// Session record claim (protocol/gatt-binding.md record-summary):
+// recordCount + SHA-256 over the session's full canonical segments array.
+static rt::Sha256 sessionHash;
+static uint32_t sessionRecordCount = 0;
+static const char kEmptyListHash[] =
+    "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
 
 static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
   if (bleService.connected()) {
@@ -76,6 +55,65 @@ static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
     Serial.print(" bytes=");
     Serial.println(len);
   }
+}
+
+static void startSession() {
+  sessionStartMs = millis();
+  sessionActive = true;
+  chunkSeq = 0;
+  chunkInFlight = false;
+  capture::SegmenterConfig segConfig;
+  segmenter.reset(segConfig);
+
+  // Session record claim restarts with the session.
+  sessionHash.init();
+  sessionHash.update(reinterpret_cast<const uint8_t*>("["), 1);
+  sessionRecordCount = 0;
+  anyChunkSent = false;
+  bleService.setRecordSummary(0, kEmptyListHash);
+
+  // Session id: session-start ms + a 64-bit suffix mixed from BOTH nRF52840
+  // FICR DEVICEID words (factory-random, per-device) and micros() (per
+  // boot) — >= 48 random bits, unique across reboots without an RTC.
+  uint32_t d0 = *reinterpret_cast<volatile uint32_t*>(0x10000060UL);
+  uint32_t d1 = *reinterpret_cast<volatile uint32_t*>(0x10000064UL);
+  uint64_t mix = (uint64_t(d0) << 32) | uint64_t(d1);
+  mix ^= uint64_t(micros()) + 0x9E3779B97F4A7C15ULL;
+  mix = (mix ^ (mix >> 30)) * 0xBF58476D1CE4E5B9ULL;  // splitmix64 finalizer
+  mix = (mix ^ (mix >> 27)) * 0x94D049BB133111EBULL;
+  mix ^= mix >> 31;
+  snprintf(sessionId, sizeof sessionId, "s-%08lx-%016llx",
+           (unsigned long)sessionStartMs, (unsigned long long)mix);
+  bleService.setSessionId(sessionId);
+  imuCapture.begin(sessionStartMs);
+  Serial.print("session start ");
+  Serial.println(sessionId);
+}
+
+static void stopSession() {
+  sessionActive = false;
+  // Terminal transfer marker: a chunk with totalLen 0 (gatt-binding.md),
+  // sent after at least one chunk has been transferred.
+  if (anyChunkSent) {
+    notifyOrLogChunk("", 0, chunkSeq);
+    anyChunkSent = false;
+  }
+  Serial.println("session stop");
+}
+
+// Adds a completed segment to the session record claim (record-summary).
+static void recordSegment(const contract::SegmentRecord& seg) {
+  if (sessionRecordCount > 0) {
+    sessionHash.update(reinterpret_cast<const uint8_t*>(","), 1);
+  }
+  contract::updateSessionRecordHash(sessionHash, seg);
+  sessionRecordCount++;
+  // Current claim = hash of the complete array so far; finalize a copy.
+  rt::Sha256 withBracket = sessionHash;
+  withBracket.update(reinterpret_cast<const uint8_t*>("]"), 1);
+  char hex[65];
+  rt::sha256HexFinal(withBracket, hex);
+  bleService.setRecordSummary(sessionRecordCount, hex);
 }
 
 // Serialize + hash one segment as a single-record chunk and hand it to the
@@ -101,6 +139,7 @@ static void emitSegment(const contract::SegmentRecord& seg) {
   }
   chunkInFlight = true;
   chunkInFlightIndex = chunkSeq;
+  anyChunkSent = true;
   notifyOrLogChunk(chunkBuf, size_t(len), chunkInFlightIndex);
 }
 
@@ -131,7 +170,8 @@ void setup() {
 
   startSession();
 
-  if (!bleService.begin(kFirmwareVersion, sessionId)) {
+  if (!bleService.begin(kFirmwareVersion, sessionId,
+                        capture::SegmenterConfig().algorithmVersion)) {
     Serial.println("BLE init failed");
   } else {
     Serial.print("BLE advertising as ");
@@ -147,24 +187,31 @@ void loop() {
     using Type = ble::ControlCommand::Type;
     switch (cmd.type) {
       case Type::Ack:
-        // accepted → chunk delivered exactly once; anything else → resend.
+        // accepted → chunk delivered exactly once; advance. Rejected →
+        // keep the chunk in flight and re-send it (resumable).
         if (chunkInFlight && cmd.chunkIndex == int32_t(chunkInFlightIndex)) {
-          chunkInFlight = false;
-          chunkSeq++;
-          Serial.print("ack chunk ");
-          Serial.println(chunkInFlightIndex);
+          if (cmd.accepted) {
+            chunkInFlight = false;
+            chunkSeq++;
+            Serial.print("ack chunk ");
+            Serial.println(chunkInFlightIndex);
+          } else {
+            Serial.print("nack chunk, resent ");
+            Serial.println(chunkInFlightIndex);
+            notifyOrLogChunk(chunkBuf, strlen(chunkBuf), chunkInFlightIndex);
+          }
         }
         break;
       case Type::Resume:
         // Resume-from-index: re-send the retained in-flight chunk when the
         // app asks for it (chunks already acked are gone in this skeleton).
-        if (chunkInFlight && cmd.chunkIndex == int32_t(chunkInFlightIndex)) {
+        if (chunkInFlight && cmd.fromIndex == int32_t(chunkInFlightIndex)) {
           notifyOrLogChunk(chunkBuf, strlen(chunkBuf), chunkInFlightIndex);
           Serial.print("resume resent chunk ");
           Serial.println(chunkInFlightIndex);
         } else {
-          Serial.print("resume ignored for chunk ");
-          Serial.println(cmd.chunkIndex);
+          Serial.print("resume ignored from index ");
+          Serial.println(cmd.fromIndex);
         }
         break;
       case Type::SessionStart:
@@ -187,6 +234,7 @@ void loop() {
     if (!sessionActive) continue;
     contract::SegmentRecord seg;
     if (segmenter.push(sample, seg)) {
+      recordSegment(seg);  // claimed regardless of delivery (see README)
       emitSegment(seg);
     }
   }
@@ -213,8 +261,11 @@ void loop() {
     Serial.print(droppedSegments);
     Serial.print(" chunk=");
     Serial.print(chunkInFlight ? "inflight" : "idle");
+    Serial.print(" fifoOverflows=");
+    Serial.print(imuCapture.fifoOverflows());
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
+    bleService.setFifoOverflows(imuCapture.fifoOverflows());  // identity
   }
 
   delay(1);

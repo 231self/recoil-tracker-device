@@ -8,9 +8,17 @@ namespace ble {
 
 namespace {
 
-// Minimal JSON field extraction for control/session payloads (the contract
-// fixes key names, so a strstr scan is sufficient — no full parser needed
-// on the write path).
+// nRF52840 FICR.DEVICEID[0..1] (read-only factory registers, Nordic PS) —
+// stable per-device identity bytes for the identity characteristic.
+void readDeviceIdHex(char out[17]) {
+  uint32_t d0 = *reinterpret_cast<volatile uint32_t*>(0x10000060UL);
+  uint32_t d1 = *reinterpret_cast<volatile uint32_t*>(0x10000064UL);
+  snprintf(out, 17, "%08lx%08lx", (unsigned long)d0, (unsigned long)d1);
+}
+
+// Minimal JSON field extraction for control payloads (the contract fixes
+// key names, so a strstr scan is sufficient — no full parser needed on the
+// write path).
 const char* findKey(const char* json, const char* key) {
   char pattern[40];
   snprintf(pattern, sizeof pattern, "\"%s\"", key);
@@ -48,19 +56,30 @@ bool parseQuoted(const char* json, const char* key, char* out, size_t cap) {
 
 }  // namespace
 
-bool Service::begin(const char* firmwareVersion, const char* sessionId) {
+void Service::writeIdentity() {
   char identity[160];
   snprintf(identity, sizeof identity,
-           "{\"firmwareVersion\":\"%s\",\"contractVersion\":%u,"
-           "\"labelEnumVersion\":%u}",
-           firmwareVersion, unsigned(contract::kContractVersion),
-           unsigned(contract::kLabelEnumVersion));
+           "{\"deviceId\":\"%s\",\"model\":\"%s\",\"firmware\":\"%s\","
+           "\"algorithmVersion\":%ld,\"fifoOverflows\":%lu}",
+           deviceId_, kDeviceModel, firmware_, (long)algorithmVersion_,
+           (unsigned long)fifoOverflows_);
   identityChar_.writeValue(identity);
+}
 
-  setSessionRecord(sessionId);
+bool Service::begin(const char* firmwareVersion, const char* sessionId,
+                    int32_t algorithmVersion) {
+  readDeviceIdHex(deviceId_);
+  snprintf(firmware_, sizeof firmware_, "%s", firmwareVersion);
+  algorithmVersion_ = algorithmVersion;
+  fifoOverflows_ = 0;
+  writeIdentity();
+
+  setSessionId(sessionId);
+  setRecordSummary(0, "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
 
   service_.addCharacteristic(identityChar_);
   service_.addCharacteristic(sessionChar_);
+  service_.addCharacteristic(summaryChar_);
   service_.addCharacteristic(recordsChar_);
   service_.addCharacteristic(controlChar_);
 
@@ -92,9 +111,12 @@ bool Service::parseControl(const char* json, size_t len, ControlCommand& out) {
   char command[24];
   if (parseQuoted(json, "command", command, sizeof command)) {
     if (strcmp(command, "resume") == 0) {
+      // Binding command: {"command":"resume","fromIndex":N}
       out.type = ControlCommand::Type::Resume;
-      return parseInt(json, "chunkIndex", out.chunkIndex);
+      return parseInt(json, "fromIndex", out.fromIndex);
     }
+    // Firmware-local bench commands (not part of the normative binding —
+    // see firmware/README.md).
     if (strcmp(command, "session-start") == 0) {
       out.type = ControlCommand::Type::SessionStart;
       return true;
@@ -131,33 +153,62 @@ bool Service::takeCommand(ControlCommand& out) {
 
 bool Service::connected() const { return BLE.connected(); }
 
-void Service::setSessionRecord(const char* sessionId) {
-  char record[192];
-  snprintf(record, sizeof record,
-           "{\"sessionId\":\"%s\",\"phoneClockAnchor\":"
-           "{\"offsetMs\":0,\"driftMsPerMinute\":0.0}}",
-           sessionId);
+void Service::setSessionId(const char* sessionId) {
+  char record[64];
+  snprintf(record, sizeof record, "{\"sessionId\":\"%s\"}", sessionId);
   sessionChar_.writeValue(record);
 }
 
+void Service::setRecordSummary(uint32_t recordCount, const char* contentHash65) {
+  char summary[96];
+  snprintf(summary, sizeof summary, "%lu:%s", (unsigned long)recordCount,
+           contentHash65);
+  summaryChar_.writeValue(summary);
+}
+
+void Service::setFifoOverflows(uint32_t fifoOverflows) {
+  if (fifoOverflows == fifoOverflows_) return;
+  fifoOverflows_ = fifoOverflows;
+  writeIdentity();
+}
+
 void Service::notifyChunk(const char* json, size_t len, uint32_t chunkIndex) {
-  // Transport framing (GATT layer, not part of the contract JSON): first
-  // notify is "#<chunkIndex>|<totalLength>", then raw slices in order.
-  char header[24];
-  int hlen = snprintf(header, sizeof header, "#%lu|%lu", (unsigned long)chunkIndex,
-                      (unsigned long)len);
-  if (hlen <= 0) return;
+  // protocol/gatt-binding.md record-data framing: the header
+  // "#<chunkIndex>|<totalLen>|" shares the first fragment with the first
+  // payload bytes; later fragments are raw continuation bytes. A chunk with
+  // totalLen 0 is the terminal transfer marker.
+  if (!recordsChar_.subscribed()) return;
+
+  char fragment[kFragmentBytes + 1];
+  int hlen = snprintf(fragment, sizeof fragment, "#%lu|%lu|",
+                      (unsigned long)chunkIndex, (unsigned long)len);
+  if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) return;
+
+  // First fragment: header + as many payload bytes as fit (<= 20 bytes,
+  // the minimum ATT payload).
+  size_t offset = 0;
+  size_t firstPayload = kFragmentBytes - size_t(hlen);
+  if (firstPayload > len) firstPayload = len;
+  memcpy(fragment + hlen, json, firstPayload);
   // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with the
   // CCCD enabled sends the notification (no separate notify() call).
-  recordsChar_.writeValue(static_cast<const void*>(header), hlen);
+  recordsChar_.writeValue(static_cast<const void*>(fragment),
+                          size_t(hlen) + firstPayload);
+  offset = firstPayload;
 
-  size_t offset = 0;
+  // Subsequent fragments: raw continuation bytes.
   while (offset < len) {
     size_t take = len - offset;
-    if (take > kSliceBytes) take = kSliceBytes;
-    recordsChar_.writeValue(static_cast<const void*>(json + offset), int(take));
+    if (take > kFragmentBytes) take = kFragmentBytes;
+    recordsChar_.writeValue(static_cast<const void*>(json + offset),
+                            int(take));
     offset += take;
   }
+
+  // NOTE: a large chunk notifies from loop() for the whole blast; the
+  // capture FIFO can overrun while the loop is busy here (counted as
+  // fifoOverflows in identity). Post-session bulk sync (OpenSpec task 2.4)
+  // is the fix — sync while capture is stopped.
 }
 
 }  // namespace ble

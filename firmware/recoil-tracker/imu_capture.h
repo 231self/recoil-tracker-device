@@ -51,6 +51,9 @@ class ImuCapture {
   size_t available() const;
   uint32_t droppedSamples() const { return dropped_; }
   uint32_t saturatedSamples() const { return saturated_; }
+  // Sample-timestamp gaps >4 ms (FIFO overrun or loop stall), monotonic
+  // for the boot; surfaced as identity's fifoOverflows (gatt-binding.md).
+  uint32_t fifoOverflows() const { return fifoOverflows_; }
   bool hardwareOk() const { return hardwareOk_; }
 
  private:
@@ -62,7 +65,14 @@ class ImuCapture {
   uint32_t sessionStartMs_ = 0;
   uint32_t dropped_ = 0;
   uint32_t saturated_ = 0;
+  uint32_t fifoOverflows_ = 0;  // boot-lifetime; not reset per session
   bool hardwareOk_ = false;
+  bool hwStarted_ = false;  // mbed interrupt thread starts only once
+
+  // Monotonic timestamp clamp: never stamp a sample before the previous
+  // one (prevents unsigned-gap wrap in segmentation).
+  uint32_t lastStampedMs_ = 0;
+  bool haveStamped_ = false;
 
   // FIFO batch drain bookkeeping (single-threaded, loop context).
   int pendingInBatch_ = 0;

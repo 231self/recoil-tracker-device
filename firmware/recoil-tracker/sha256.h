@@ -24,6 +24,10 @@ struct Sha256 {
 // Convenience: SHA-256 of data as lowercase hex (65 bytes incl. NUL).
 void sha256Hex(const uint8_t* data, size_t len, char outHex[65]);
 
+// Finalizes ctx in place and writes lowercase hex (65 bytes incl. NUL);
+// pass a copy when the context must keep accumulating.
+void sha256HexFinal(Sha256& ctx, char outHex[65]);
+
 }  // namespace rt
 
 #endif  // RECOIL_TRACKER_SHA256_H

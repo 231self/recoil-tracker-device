@@ -5,39 +5,64 @@ continuous 1.6 kHz motion capture, segmentation into contract records, and
 BLE streaming of the **tracker sync contract** (`protocol/`, contractVersion
 **1**).
 
-## GATT UUIDs (mirror these in the apps' `BleDefinitions`)
+> **The normative GATT surface is
+> [`protocol/gatt-binding.md`](../protocol/gatt-binding.md)** (owned by this
+> repo, mirrored by the apps' `BleDefinitions`). The UUIDs below are
+> repeated prominently for convenience; the binding file wins on any
+> disagreement.
 
-**Service — Recoil Tracker (`52540001-0000-4d42-9a10-000000000000`)**
+## GATT UUIDs (contract v1 — scheme `54524bXX-0001-4000-8000-54524b53594e`)
+
+**Service — `54524b00-0001-4000-8000-54524b53594e`** (local name
+`RecoilTracker`)
 
 | # | Characteristic | UUID | Properties | Payload |
 |---|----------------|------|------------|---------|
-| 1 | identity | `52540002-0000-4d42-9a10-000000000000` | READ | `{"firmwareVersion":"0.2.0-dev","contractVersion":1,"labelEnumVersion":1}` |
-| 2 | session | `52540003-0000-4d42-9a10-000000000000` | READ, WRITE | `SessionRecord` JSON: `{"sessionId":"s-…","phoneClockAnchor":{"offsetMs":0,"driftMsPerMinute":0.0}}` (app writes the real anchor at sync, firmware echoes it) |
-| 3 | records | `52540004-0000-4d42-9a10-000000000000` | NOTIFY | `SyncChunk` JSON (see transport framing below) |
-| 4 | control | `52540005-0000-4d42-9a10-000000000000` | WRITE | `SyncAck` JSON or a command JSON (below) |
+| 01 | identity | `54524b01-0001-4000-8000-54524b53594e` | READ | `{"deviceId":"…","model":"Nano 33 BLE Sense Rev2","firmware":"0.2.0-dev","algorithmVersion":1,"fifoOverflows":N}` |
+| 02 | session | `54524b02-0001-4000-8000-54524b53594e` | READ (never written by the app) | `{"sessionId":"s-…"}` |
+| 03 | record-summary | `54524b03-0001-4000-8000-54524b53594e` | READ | ASCII `"<recordCount>:<contentHash>"` — the device's claimed session totals |
+| 04 | record-data | `54524b04-0001-4000-8000-54524b53594e` | NOTIFY | fragmented `SyncChunk` JSON (below) |
+| 05 | control | `54524b05-0001-4000-8000-54524b53594e` | WRITE | `SyncAck` JSON or `{"command":"resume","fromIndex":N}` |
 
-Local name: **`RecoilTracker`**. Local device name/UUID changes are breaking
-changes for the apps — bump deliberately (protocol README versioning policy).
+A contract bump changes the time-mid (second UUID group) and **invalidates
+discovery** — see `protocol/gatt-binding.md`.
 
 ### Control payloads (written by the app)
 
 ```jsonc
 {"sessionId":"s-…","chunkIndex":0,"recordCount":1,"contentHash":"…","accepted":true}  // SyncAck
-{"command":"resume","chunkIndex":0}     // re-send the retained in-flight chunk
-{"command":"session-start"}             // start a new session (new sessionId)
-{"command":"session-stop"}              // stop capture
+{"command":"resume","fromIndex":0}   // re-send starting from chunk index 0
 ```
 
-### Records transport framing (GATT layer, not part of the contract JSON)
+`accepted:true` advances the device's chunk cursor; `accepted:false`
+(rejected chunk) re-sends the in-flight chunk so it stays resumable.
+The firmware additionally accepts `{"command":"session-start"}` /
+`{"command":"session-stop"}` as **firmware-local bench commands** — they
+are not part of the normative binding (the app writes only acks and
+resume).
 
-One `SyncChunk` is notified as: **first** a header notification
-`#<chunkIndex>|<byteLength>`, **then** raw JSON slices of ≤ 20 bytes (the
-minimum ATT payload, MTU 23 − 3) in order. The app concatenates until
-`byteLength` bytes are received, parses the JSON, and acks via *control*.
-The JSON never contains a leading `#` outside strings and generated ids are
-`[A-Za-z0-9_-]`, so a notification starting with `#` is unambiguously a
-header. Chunks are buffered until acknowledged; on `resume` the in-flight
-chunk is re-sent.
+### Record-data transport framing (GATT layer, not part of the contract JSON)
+
+One `SyncChunk` is notified as **fragments**: the **first fragment** is the
+ASCII header `#<chunkIndex>|<totalLen>|` immediately followed by the first
+payload bytes; **subsequent fragments** are raw continuation bytes. The
+consumer reassembles `totalLen` bytes, parses the JSON, and acks via
+control. Fragments are ≤ 20 bytes (minimum ATT payload, MTU 23 − 3), so the
+framing works at the default MTU; a negotiated MTU may carry larger
+fragments (header always first). The **terminal transfer marker** is a
+chunk with `totalLen` 0 (`#<chunkIndex>|0|`), sent when the session stops
+after at least one chunk has been transferred. The JSON never contains a
+leading `#` outside strings and generated ids are `[A-Za-z0-9_-]`, so a
+notification starting with `#` is unambiguously a header.
+
+### Record-summary semantics
+
+`recordCount` counts every `SegmentRecord` produced in the session
+(claimed whether or not delivery succeeded); `contentHash` is the SHA-256
+over the canonical JSON of the session's **full** segments array — the same
+encoding as a chunk's hash preimage, accumulated across the session. The
+app reconciles finalize against this claim and surfaces any mismatch as a
+recovery problem (sync-contract "Finalize reconciliation").
 
 ## Build
 
@@ -55,7 +80,8 @@ available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
 self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
-5-second heartbeat (ring fill, drops, saturation, segments, chunk state).
+5-second heartbeat (ring fill, drops, saturation, segments, chunk state,
+fifoOverflows).
 
 ## Capture
 
@@ -64,6 +90,8 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
   watermark interrupt (8-sample batch) on INT1; the loop drains the FIFO into
   a 512-sample ring buffer (320 ms). The stock Arduino_BMI270_BMM150 driver
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
+  Sensor init and interrupt arming run once per boot (the mbed interrupt
+  thread cannot be restarted); session restarts only reset session state.
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
@@ -71,9 +99,16 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
   mirror and these artifacts disagree, this repository wins").
 - **Frame:** the driver's Nano 33 BLE board frame; the bore-aligned frame is
   applied by the calibration routine (OpenSpec task 2.5, pending).
+- **Timestamps:** monotonic per sample (each batch is clamped to never stamp
+  earlier than the previous sample), so segmentation's gap check cannot see
+  an unsigned wrap.
 - **Saturation:** accel ±4 g and gyro ±2000 dps ranges; samples within
   ~2.5 % of a range limit set per-axis `satFlags` bits; non-finite readings
   are zeroed and flagged.
+- **Gaps:** forward timestamp jumps > 4 ms (FIFO overrun or loop stall —
+  samples lost before the ring) are counted per boot and exposed as
+  `fifoOverflows` in the identity characteristic. Ring-buffer overflow drops
+  are separately counted in the heartbeat's `dropped`.
 
 ## Contract framing & the golden cross-check
 
@@ -84,10 +119,12 @@ declaration order, every field always encoded) and computes
 hand-rolled (not ArduinoJson) because `contentHash` must be byte-identical
 to the Kotlin contract encoder's `encodeDefaults` re-encoding — key order
 and Java/Kotlin `Float.toString` number formatting are fixed by the
-contract. `sha256.*` is a compact FIPS 180-4 implementation.
+contract. `sha256.*` is a compact FIPS 180-4 implementation. The same
+encoder accumulates the session record-summary claim.
 
 The cross-language acceptance test encodes the golden segment fixture and
-must reproduce the hash pinned in `protocol/golden/`:
+must reproduce the hashes pinned in `protocol/golden/` — including
+byte-pinning `serializeChunk` against the golden chunk envelope files:
 
 ```sh
 g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
@@ -107,7 +144,7 @@ The firmware also runs the empty-list hash self-check at boot
 |------|-------|--------|
 | `arduino-cli compile` (this sketch) | CI `build-firmware`, run locally | codegen/link for the real target |
 | `arduino-cli compile nano-serial-check` | CI `build-firmware`, `renode-check` | unchanged baseline sketch |
-| `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/` (host) |
+| `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash (host) |
 | Renode bench check | CI `renode-check` | **`nano-serial-check` only** — emulated UART/LED boot smoke |
 | `protocol/validate.sh` | run locally (python3 + shasum) | golden hashes recompute byte-exactly |
 
@@ -124,12 +161,17 @@ once a board is available.
   directional priors, and the non-recoil classes (tremor, trigger-press,
   rack, mag-change, holster, bump) are task 2.2 tuning.
 - One unacked chunk at a time: a segment completed while a chunk is in
-  flight is **dropped and counted** (`segDropped` in the heartbeat). Full
-  buffer-until-ack retention for multi-hour lossless sync is task 2.4.
+  flight is **dropped and counted** (`segDropped` in the heartbeat) but
+  **still counted in the record-summary claim**, so a finalize mismatch
+  surfaces that loss as a recovery problem. Full buffer-until-ack retention
+  for multi-hour lossless sync is task 2.4.
+- **Notify blast blocking:** fragmenting a large chunk runs in `loop()`;
+  while the blast runs, capture drains stall and the BMI270 FIFO can
+  overrun — inferred gaps are counted as `fifoOverflows` in identity (the
+  heartbeat's `dropped` only counts ring-buffer overflow, which happens
+  later). The fix is the post-session bulk path (task 2.4): sync while
+  capture is stopped.
 - No calibration yet (task 2.5): samples are board-frame, not bore-frame.
-- Live notify of a large chunk competes with FIFO drain; a very long notify
-  burst can overflow the ring (counted in `dropped`). Post-session bulk
-  sync (task 2.4) removes this pressure.
 - RAM: ~132 KB static of 256 KB (50 %) — chunk buffer (32 KB), ring
   (16 KB), segment store (~8 KB) dominate; all are named constants in the
   headers if they need tuning on real hardware.

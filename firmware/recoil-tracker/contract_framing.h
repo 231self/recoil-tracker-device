@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sha256.h"
+
 namespace contract {
 
 // Wire-protocol version constants (protocol/README.md versioning policy).
@@ -82,6 +84,14 @@ int serializeChunk(const SyncChunk& chunk, char* out, size_t cap);
 
 // SHA-256 lowercase hex over canonicalSegments[0..len).
 void contentHashOf(const char* canonicalSegments, size_t len, char outHex[65]);
+
+// Feeds the canonical JSON of one segment into an existing SHA-256
+// context — the session-level record-summary accumulation
+// (protocol/gatt-binding.md). Callers add the '[' , ',' and ']' framing
+// bytes around the segments themselves; a session with N segments hashes
+// exactly the same bytes as serializeSegments() over those N records.
+void updateSessionRecordHash(rt::Sha256& ctx,
+                             const SegmentRecord& segment);
 
 // Byte form of value as Java/Kotlin Float.toString would encode it.
 // Returns false for NaN/Inf or if cap is too small.

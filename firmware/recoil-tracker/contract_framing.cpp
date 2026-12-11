@@ -17,9 +17,18 @@ struct Writer {
   size_t cap;
   size_t len;
   bool ok;
+  // When non-null, bytes are fed to this SHA-256 context instead of buf
+  // (session record-summary accumulation; no buffer overflow possible).
+  rt::Sha256* hash;
 
   void put(char c) {
     if (!ok) return;
+    if (hash) {
+      uint8_t b = static_cast<uint8_t>(c);
+      hash->update(&b, 1);
+      len++;
+      return;
+    }
     if (len + 1 >= cap) {
       ok = false;
       return;
@@ -214,7 +223,7 @@ int serializeSegments(const SegmentRecord* segments, size_t count, char* out,
                       size_t cap) {
   if (!out || cap < 2) return -1;
   if (count > 0 && !segments) return -1;
-  Writer w{out, cap, 0, true};
+  Writer w{out, cap, 0, true, nullptr};
   w.put('[');
   for (size_t i = 0; i < count; i++) {
     if (i) w.put(',');
@@ -224,6 +233,11 @@ int serializeSegments(const SegmentRecord* segments, size_t count, char* out,
   if (!w.ok) return -1;
   out[w.len] = '\0';
   return int(w.len);
+}
+
+void updateSessionRecordHash(rt::Sha256& ctx, const SegmentRecord& segment) {
+  Writer w{nullptr, 0, 0, true, &ctx};
+  putSegment(w, segment);
 }
 
 void contentHashOf(const char* canonicalSegments, size_t len, char outHex[65]) {
@@ -236,7 +250,7 @@ int serializeChunk(const SyncChunk& chunk, char* out, size_t cap) {
 
   // Envelope prefix: {"sessionId":"...","chunkIndex":N,"segments":
   char prefix[256];
-  Writer p{prefix, sizeof prefix, 0, true};
+  Writer p{prefix, sizeof prefix, 0, true, nullptr};
   p.put('{');
   p.puts("\"sessionId\":");
   putJsonString(p, chunk.sessionId);

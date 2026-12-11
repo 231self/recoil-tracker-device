@@ -10,8 +10,10 @@ base plate housing.
   Nano 33 BLE Sense Rev2.
 - `firmware/recoil-tracker/` — tracker firmware: 1.6 kHz BMI270 capture,
   segmentation into contract records, SHA-256 contentHash framing, and the
-  BLE GATT service that emits sync-contract chunks (build instructions and
-  GATT UUIDs in [`firmware/README.md`](firmware/README.md)).
+  BLE GATT service that emits sync-contract chunks. The **normative GATT
+  binding** (UUIDs, payloads, fragment framing) is
+  [`protocol/gatt-binding.md`](protocol/gatt-binding.md); build
+  instructions in [`firmware/README.md`](firmware/README.md).
 - The **tracker sync contract** — the normative, versioned wire protocol
   shared with the apps (session identity, envelope, timestamps, label enum,
   provenance stamps). Owned here because firmware emits it; the private apps
