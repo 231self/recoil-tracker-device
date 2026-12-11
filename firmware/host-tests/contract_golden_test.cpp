@@ -1,7 +1,10 @@
 // Cross-language golden test: the firmware's canonical JSON encoder and
 // SHA-256 contentHash must reproduce the pinned values in
 // protocol/golden/ (computed independently with shasum and cross-checked
-// against the apps repo's SyncContractTest.kt).
+// against the apps repo's SyncContractTest.kt). The SyncChunk envelope is
+// byte-pinned against golden/*.chunk.json (compact canonical encoding,
+// regenerated from this encoder when the byte-pin landed — preimages are
+// unchanged).
 //
 // Build (from the repo root):
 //   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
@@ -128,6 +131,13 @@ void testEmptyList() {
   check(strcmp(hash, kGoldenEmptyHash) == 0, "empty-list contentHash", hash);
 }
 
+std::string readFileBytes(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
 void testChunkEnvelope() {
   contract::SegmentRecord seg = makeGoldenSegment();
   contract::SyncChunk chunk;
@@ -158,6 +168,54 @@ void testChunkEnvelope() {
   char small[64];
   check(contract::serializeChunk(chunk, small, sizeof small) == -1,
         "serializeChunk rejects undersized buffer");
+  // Undersized cap smaller than the prefix must fail cleanly (size_t
+  // underflow guard).
+  char tiny[8];
+  check(contract::serializeChunk(chunk, tiny, sizeof tiny) == -1,
+        "serializeChunk rejects cap <= prefix length");
+}
+
+// Byte-pin: firmware serializeChunk output must equal the golden chunk
+// envelope files byte-for-byte (not just their embedded hashes).
+void testChunkFileBytes(const char* goldenDir) {
+  if (!goldenDir) {
+    std::printf("SKIP chunk file byte-pin (no golden dir given)\n");
+    return;
+  }
+
+  contract::SegmentRecord seg = makeGoldenSegment();
+  contract::SyncChunk chunk;
+  chunk.sessionId = "sess-abc";
+  chunk.chunkIndex = 0;
+  chunk.segments = &seg;
+  chunk.segmentCount = 1;
+  char out[4096];
+  int len = contract::serializeChunk(chunk, out, sizeof out);
+  check(len > 0, "byte-pin: serializeChunk(segment) succeeds");
+  if (len > 0) {
+    std::string fileBytes =
+        readFileBytes(std::string(goldenDir) + "/segment-s0.chunk.json");
+    check(fileBytes == std::string(out, size_t(len)),
+          "byte-pin: serializeChunk == protocol/golden/segment-s0.chunk.json",
+          fileBytes.size() == size_t(len) ? std::string("bytes differ")
+                                          : std::string("length differs"));
+  }
+
+  contract::SyncChunk emptyChunk;
+  emptyChunk.sessionId = "sess-empty";
+  emptyChunk.chunkIndex = 0;
+  emptyChunk.segments = nullptr;
+  emptyChunk.segmentCount = 0;
+  len = contract::serializeChunk(emptyChunk, out, sizeof out);
+  check(len > 0, "byte-pin: serializeChunk(empty) succeeds");
+  if (len > 0) {
+    std::string fileBytes =
+        readFileBytes(std::string(goldenDir) + "/empty.chunk.json");
+    check(fileBytes == std::string(out, size_t(len)),
+          "byte-pin: serializeChunk == protocol/golden/empty.chunk.json",
+          fileBytes.size() == size_t(len) ? std::string("bytes differ")
+                                          : std::string("length differs"));
+  }
 }
 
 }  // namespace
@@ -169,6 +227,7 @@ int main(int argc, char** argv) {
   testGoldenPreimage(goldenDir);
   testEmptyList();
   testChunkEnvelope();
+  testChunkFileBytes(goldenDir);
 
   if (failures == 0) {
     std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);

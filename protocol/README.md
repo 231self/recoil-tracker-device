@@ -17,7 +17,7 @@ that the tracker firmware emits and the app consumes.
 | --- | --- |
 | `label-enum.json` | Canonical label enum: canonical wire names, kinds, `labelEnumVersion` |
 | `sync-contract.schema.json` | JSON Schema (draft 2020-12) for the envelope and the hash preimage |
-| `golden/` | Golden vectors: canonical JSON preimages with pinned SHA-256 `contentHash` values, plus envelope instances that carry them |
+| `golden/` | Golden vectors: canonical JSON preimages with pinned SHA-256 `contentHash` values, plus envelope instances that carry them. Envelope instances are the **compact canonical encoding** produced by the firmware's `serializeChunk` (byte-pinned by `firmware/host-tests/contract_golden_test.cpp`); they were regenerated from pretty-printed fixtures when that byte-pin landed — the preimage files and their pinned hashes never changed. |
 | `validate.sh` | Parse + hash-recomputation gate (exit 0 = green) |
 
 ## Versioning policy

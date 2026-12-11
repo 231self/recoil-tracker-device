@@ -244,6 +244,7 @@ int serializeChunk(const SyncChunk& chunk, char* out, size_t cap) {
   p.putInt(chunk.chunkIndex);
   p.puts(",\"segments\":");
   if (!p.ok) return -1;
+  if (cap <= p.len) return -1;  // guard size_t underflow in cap - p.len
 
   int segLen = serializeSegments(chunk.segments, chunk.segmentCount,
                                  out + p.len, cap - p.len);
