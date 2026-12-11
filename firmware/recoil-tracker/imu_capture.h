@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sample_sanitizer.h"
+
 class ImuCapture {
  public:
   // Ring capacity: 512 samples = 320 ms at 1600 Hz (~16 KB RAM). The ring
@@ -22,20 +24,13 @@ class ImuCapture {
   static constexpr float kSampleRateHz = 1600.0f;
   static constexpr uint8_t kFifoBatchSize = 8;  // library watermark batch
 
-  // Per-axis saturation flags (accel range +/-4 g, gyro range +/-2000 dps;
-  // values near either range limit are flagged as saturated).
-  static constexpr uint8_t kSatAccelX = 1u << 0;
-  static constexpr uint8_t kSatAccelY = 1u << 1;
-  static constexpr uint8_t kSatAccelZ = 1u << 2;
-  static constexpr uint8_t kSatGyroX = 1u << 3;
-  static constexpr uint8_t kSatGyroY = 1u << 4;
-  static constexpr uint8_t kSatGyroZ = 1u << 5;
+  // Saturation/clamp flag bits live in sample_sanitizer.h (capture::kSat*).
 
   struct Sample {
     float accelMps2[3];  // x, y, z [m/s^2]
     float gyroRadS[3];   // x, y, z [rad/s], index-paired with accel
     uint32_t tMs;        // ms since session start (tracker monotonic clock)
-    uint8_t satFlags;    // kSat* bitmask
+    uint8_t satFlags;    // capture::kSat* bitmask
   };
 
   // Initializes the BMI270 at 1600 Hz accel+gyro ODR, +/-4 g and
@@ -54,6 +49,9 @@ class ImuCapture {
   // Sample-timestamp gaps >4 ms (FIFO overrun or loop stall), monotonic
   // for the boot; surfaced as identity's fifoOverflows (gatt-binding.md).
   uint32_t fifoOverflows() const { return fifoOverflows_; }
+  // Samples rejected by sanitizeSample (non-finite components) — dropped
+  // before the ring so framing never sees them; boot-lifetime.
+  uint32_t nonFiniteDropped() const { return nonFiniteDropped_; }
   bool hardwareOk() const { return hardwareOk_; }
 
  private:
@@ -66,13 +64,13 @@ class ImuCapture {
   uint32_t dropped_ = 0;
   uint32_t saturated_ = 0;
   uint32_t fifoOverflows_ = 0;  // boot-lifetime; not reset per session
+  uint32_t nonFiniteDropped_ = 0;
   bool hardwareOk_ = false;
   bool hwStarted_ = false;  // mbed interrupt thread starts only once
 
-  // Monotonic timestamp clamp: never stamp a sample before the previous
-  // one (prevents unsigned-gap wrap in segmentation).
-  uint32_t lastStampedMs_ = 0;
-  bool haveStamped_ = false;
+  // Monotonic timestamp grid (see capture::StampGrid): never stamps a
+  // sample before the previous one and counts real forward gaps.
+  capture::StampGrid stampGrid_;
 
   // FIFO batch drain bookkeeping (single-threaded, loop context).
   int pendingInBatch_ = 0;

@@ -35,9 +35,12 @@ static uint32_t droppedSegments = 0;  // completed but blocked by an unacked chu
 // In-flight chunk: serialized once, buffered until the app acks it
 // (SyncAck), so transfer resumes exactly once after a disconnect.
 static char chunkBuf[32768];
+static size_t chunkBufLen = 0;  // exact serialized length (never strlen)
 static bool chunkInFlight = false;
 static uint32_t chunkInFlightIndex = 0;
 static bool anyChunkSent = false;  // terminal marker sent at session stop
+static uint32_t discardedChunks = 0;     // failed serialization -> identity
+static uint32_t nonFiniteDroppedAtBoundary = 0;  // belt at ring->segmenter
 
 // Session record claim (protocol/gatt-binding.md record-summary):
 // recordCount + SHA-256 over the session's full canonical segments array.
@@ -134,13 +137,17 @@ static void emitSegment(const contract::SegmentRecord& seg) {
 
   int len = contract::serializeChunk(chunk, chunkBuf, sizeof chunkBuf);
   if (len < 0) {
-    Serial.println("segment dropped (chunk buffer overflow)");
+    // Fail closed: serialization aborted (non-finite value, buffer
+    // overflow) — discard the WHOLE chunk, never notify/log partial JSON.
+    discardedChunks++;
+    Serial.println("chunk discarded (serialize failed)");
     return;
   }
+  chunkBufLen = size_t(len);
   chunkInFlight = true;
   chunkInFlightIndex = chunkSeq;
   anyChunkSent = true;
-  notifyOrLogChunk(chunkBuf, size_t(len), chunkInFlightIndex);
+  notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
 }
 
 // Empty-chunk contract self-check: SHA-256 of the canonical empty segments
@@ -198,7 +205,7 @@ void loop() {
           } else {
             Serial.print("nack chunk, resent ");
             Serial.println(chunkInFlightIndex);
-            notifyOrLogChunk(chunkBuf, strlen(chunkBuf), chunkInFlightIndex);
+            notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
           }
         }
         break;
@@ -206,7 +213,7 @@ void loop() {
         // Resume-from-index: re-send the retained in-flight chunk when the
         // app asks for it (chunks already acked are gone in this skeleton).
         if (chunkInFlight && cmd.fromIndex == int32_t(chunkInFlightIndex)) {
-          notifyOrLogChunk(chunkBuf, strlen(chunkBuf), chunkInFlightIndex);
+          notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
           Serial.print("resume resent chunk ");
           Serial.println(chunkInFlightIndex);
         } else {
@@ -229,9 +236,19 @@ void loop() {
   imuCapture.poll();
   ImuCapture::Sample sample;
   size_t drained = 0;
+  static const capture::SanitizeLimits kBoundaryLimits;
   while (imuCapture.pop(sample)) {
     drained++;
     if (!sessionActive) continue;
+    // Belt at the ring -> segmenter boundary: a sample with non-finite
+    // components never reaches segmentation or framing (imu_capture
+    // already sanitizes at the ring write; this catches corruption in
+    // between). In-range samples pass through untouched.
+    if (!capture::sanitizeSample(sample.accelMps2, sample.gyroRadS,
+                                 kBoundaryLimits, nullptr)) {
+      nonFiniteDroppedAtBoundary++;
+      continue;
+    }
     contract::SegmentRecord seg;
     if (segmenter.push(sample, seg)) {
       recordSegment(seg);  // claimed regardless of delivery (see README)
@@ -263,9 +280,14 @@ void loop() {
     Serial.print(chunkInFlight ? "inflight" : "idle");
     Serial.print(" fifoOverflows=");
     Serial.print(imuCapture.fifoOverflows());
+    Serial.print(" nonFinite=");
+    Serial.print(imuCapture.nonFiniteDropped() + nonFiniteDroppedAtBoundary);
+    Serial.print(" discChunks=");
+    Serial.print(discardedChunks);
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
     bleService.setFifoOverflows(imuCapture.fifoOverflows());  // identity
+    bleService.setDiscardedChunks(discardedChunks);           // identity
   }
 
   delay(1);

@@ -69,31 +69,44 @@ void putJsonString(Writer& w, const char* s) {
   w.put('"');
 }
 
-void putFloat(Writer& w, float v) {
+// Formats v first and only then writes it: a value that cannot be
+// formatted (NaN/Inf) aborts the writer BEFORE any separator for it is
+// emitted, so a failed serialization can never leave an empty slot (",,")
+// in the buffer — and the caller discards the whole chunk (returns -1).
+bool putFloat(Writer& w, float v) {
   char tmp[40];
   if (!formatCanonicalFloat(v, tmp, sizeof tmp)) {
-    // Non-finite values are rejected upstream; fail closed rather than emit
-    // a hash-invalid token.
     w.ok = false;
-    return;
+    return false;
   }
   w.puts(tmp);
+  return true;
 }
 
 void putSamples(Writer& w, const ImuSamples& s) {
   w.put('{');
   w.puts("\"sampleRateHz\":");
-  putFloat(w, s.sampleRateHz);
-  w.puts(",\"accel\":[");
+  if (!putFloat(w, s.sampleRateHz)) return;
   size_t accelLen = s.sampleCount * 3;
+  w.puts(",\"accel\":[");
   for (size_t i = 0; i < accelLen; i++) {
+    char num[40];
+    if (!formatCanonicalFloat(s.accel[i], num, sizeof num)) {
+      w.ok = false;
+      return;  // abort array + chunk; no separator written for this value
+    }
     if (i) w.put(',');
-    putFloat(w, s.accel[i]);
+    w.puts(num);
   }
   w.puts("],\"gyro\":[");
   for (size_t i = 0; i < accelLen; i++) {
+    char num[40];
+    if (!formatCanonicalFloat(s.gyro[i], num, sizeof num)) {
+      w.ok = false;
+      return;
+    }
     if (i) w.put(',');
-    putFloat(w, s.gyro[i]);
+    w.puts(num);
   }
   w.put(']');
   w.put('}');

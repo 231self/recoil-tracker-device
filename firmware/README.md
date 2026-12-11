@@ -18,7 +18,7 @@ BLE streaming of the **tracker sync contract** (`protocol/`, contractVersion
 
 | # | Characteristic | UUID | Properties | Payload |
 |---|----------------|------|------------|---------|
-| 01 | identity | `54524b01-0001-4000-8000-54524b53594e` | READ | `{"deviceId":"…","model":"Nano 33 BLE Sense Rev2","firmware":"0.2.0-dev","algorithmVersion":1,"fifoOverflows":N}` |
+| 01 | identity | `54524b01-0001-4000-8000-54524b53594e` | READ | `{"deviceId":"…","model":"Nano 33 BLE Sense Rev2","firmware":"0.2.0-dev","algorithmVersion":1,"fifoOverflows":N,"discardedChunks":N}` |
 | 02 | session | `54524b02-0001-4000-8000-54524b53594e` | READ (never written by the app) | `{"sessionId":"s-…"}` |
 | 03 | record-summary | `54524b03-0001-4000-8000-54524b53594e` | READ | ASCII `"<recordCount>:<contentHash>"` — the device's claimed session totals |
 | 04 | record-data | `54524b04-0001-4000-8000-54524b53594e` | NOTIFY | fragmented `SyncChunk` JSON (below) |
@@ -102,9 +102,16 @@ fifoOverflows).
 - **Timestamps:** monotonic per sample (each batch is clamped to never stamp
   earlier than the previous sample), so segmentation's gap check cannot see
   an unsigned wrap.
-- **Saturation:** accel ±4 g and gyro ±2000 dps ranges; samples within
-  ~2.5 % of a range limit set per-axis `satFlags` bits; non-finite readings
-  are zeroed and flagged.
+- **Sanitization:** every sample is sanitized before it can reach the ring
+  (`sample_sanitizer.*`, host-tested): a sample with any NaN/Inf component
+  is **dropped entirely** (never zero-filled, never forwarded), and finite
+  out-of-range values are **clamped** to the configured ±4 g / ±2000 dps
+  limits (the BMI270 chip can do ±8 g; this firmware configures ±4 g) and
+  flagged. Dropped samples leave a sub-millisecond hole; the monotonic
+  timestamp grid is preserved and real losses still count in
+  `fifoOverflows`.
+- **Saturation:** samples within ~2.5 % of a range limit set per-axis
+  `satFlags` bits.
 - **Gaps:** forward timestamp jumps > 4 ms (FIFO overrun or loop stall —
   samples lost before the ring) are counted per boot and exposed as
   `fifoOverflows` in the identity characteristic. Ring-buffer overflow drops
@@ -130,7 +137,8 @@ byte-pinning `serializeChunk` against the golden chunk envelope files:
 g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
   firmware/host-tests/contract_golden_test.cpp \
   firmware/recoil-tracker/contract_framing.cpp \
-  firmware/recoil-tracker/sha256.cpp -o build/contract_golden_test
+  firmware/recoil-tracker/sha256.cpp \
+  firmware/recoil-tracker/sample_sanitizer.cpp -o build/contract_golden_test
 ./build/contract_golden_test protocol/golden
 # … GOLDEN_CROSSCHECK_OK 85962d4006fe826e266b9a2766cd4c4abb8bddbb7cb854bcf65f24636fc336fa
 ```
@@ -165,6 +173,17 @@ once a board is available.
   **still counted in the record-summary claim**, so a finalize mismatch
   surfaces that loss as a recovery problem. Full buffer-until-ack retention
   for multi-hour lossless sync is task 2.4.
+- **FIFO overflow → garbage samples (root cause of a malformed chunk seen
+  in live testing):** under violent motion the BMI270 FIFO overruns
+  (`fifoOverflows` in identity), which can yield garbage readings. Defense
+  in depth now: (1) capture sanitizes every sample (drop non-finite, clamp
+  out-of-range), (2) serialization fail-closes — a chunk whose JSON cannot
+  be built is discarded whole and counted in identity's `discardedChunks`
+  (never notified, never logged), with the value formatted before its
+  separator is written so a failed buffer cannot contain `,,`. The counters
+  stay visible in identity/heartbeat; **the real cure is the task-2.4
+  drain/bulk path** (sync while capture is stopped, so the FIFO cannot
+  overrun during transfer).
 - **Notify blast blocking:** fragmenting a large chunk runs in `loop()`;
   while the blast runs, capture drains stall and the BMI270 FIFO can
   overrun — inferred gaps are counted as `fifoOverflows` in identity (the

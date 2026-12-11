@@ -8,9 +8,13 @@ namespace {
 // Unit conversions (library reports g and deg/s; protocol requires SI).
 constexpr float kGToMps2 = 9.80665f;
 constexpr float kDpsToRad = 0.017453292519943295f;  // pi / 180
-// Saturation thresholds: flag when |value| is within ~2.5% of range limits.
-constexpr float kAccelSatG = 3.9f;     // range +/-4 g
-constexpr float kGyroSatDps = 1900.0f;  // range +/-2000 dps
+// Saturation thresholds (SI): flag when |value| is within ~2.5% of the
+// configured range limits (+/-4 g = 39.2266 m/s^2, +/-2000 dps).
+constexpr float kAccelSatMps2 = 38.245935f;  // 3.9 g
+constexpr float kGyroSatRadS = 33.161356f;   // 1900 dps
+
+// Limits enforced by sanitizeSample before any sample reaches the ring.
+const capture::SanitizeLimits kSanitizeLimits;
 
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
 // reuses its pin/config setup with the 1600 Hz paired ODR required by
@@ -64,8 +68,6 @@ volatile bool watermarkFired = false;
 
 void onWatermarkInterrupt() { watermarkFired = true; }
 
-bool saturates(float valueG, float limitG) { return fabsf(valueG) >= limitG; }
-
 // Same gap threshold as segmentation's kMaxSampleGapMs: a forward jump
 // beyond this means samples were lost (FIFO overrun or loop stall).
 constexpr uint32_t kMaxSampleGapMs = 4;
@@ -78,8 +80,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
   dropped_ = saturated_ = 0;
   pendingInBatch_ = poppedInBatch_ = 0;
   watermarkFired = false;
-  lastStampedMs_ = 0;
-  haveStamped_ = false;
+  stampGrid_ = capture::StampGrid{};
   // fifoOverflows_ and hwStarted_ are boot-lifetime: never reset here.
   // mbed Thread::start (inside onInterrupt) may only run once, so sensor
   // init and interrupt arming happen on the first begin() only — session
@@ -145,35 +146,41 @@ void ImuCapture::push(const float accelG[3], const float gyroDps[3],
   uint32_t spacing = (behind * 5u) / 8u;
   uint32_t tMs = elapsed > spacing ? elapsed - spacing : 0;
 
-  // Gap detection: a forward jump past the threshold means the FIFO
-  // overran or the loop stalled (samples lost before the ring). Counted
-  // per boot and exposed as identity's fifoOverflows.
-  if (haveStamped_ && tMs > lastStampedMs_ + kMaxSampleGapMs) {
-    fifoOverflows_++;
+  // Monotonic stamp: never before the previous sample (prevents the
+  // unsigned-gap wrap in segmentation); forward jumps >4 ms mean the FIFO
+  // overran or the loop stalled and are counted per boot as fifoOverflows.
+  tMs = stampGrid_.stamp(tMs, kMaxSampleGapMs, &fifoOverflows_);
+
+  // SI conversion, then sanitize BEFORE anything touches the ring:
+  // non-finite components reject the whole sample (dropped here; the ring
+  // stays clean, the time grid stays monotonic — the hole is sub-ms and
+  // real losses still show in fifoOverflows); out-of-range values are
+  // clamped to the configured +/-4 g / +/-2000 dps limits and flagged.
+  float accel[3];
+  float gyro[3];
+  for (int i = 0; i < 3; i++) {
+    accel[i] = accelG[i] * kGToMps2;
+    gyro[i] = gyroDps[i] * kDpsToRad;
   }
-  // Monotonic guarantee: never stamp a sample before the previous one
-  // (prevents the unsigned-gap wrap in segmentation's gap check).
-  if (haveStamped_ && tMs < lastStampedMs_) {
-    tMs = lastStampedMs_;
+  uint8_t sat = 0;
+  if (!capture::sanitizeSample(accel, gyro, kSanitizeLimits, &sat)) {
+    nonFiniteDropped_++;
+    return;
   }
-  lastStampedMs_ = tMs;
-  haveStamped_ = true;
+  // Near-limit saturation flags (within ~2.5% of either range limit).
+  for (int i = 0; i < 3; i++) {
+    if (fabsf(accel[i]) >= kAccelSatMps2) {
+      sat |= uint8_t(capture::kSatAccelX << i);
+    }
+    if (fabsf(gyro[i]) >= kGyroSatRadS) {
+      sat |= uint8_t(capture::kSatGyroX << i);
+    }
+  }
 
   Sample& slot = ring_[uint32_t(head_) % kRingCapacity];
-  uint8_t sat = 0;
   for (int i = 0; i < 3; i++) {
-    float a = accelG[i];
-    float g = gyroDps[i];
-    if (!isfinite(a) || saturates(a, kAccelSatG)) {
-      sat |= uint8_t(kSatAccelX << i);
-      if (!isfinite(a)) a = 0.0f;
-    }
-    if (!isfinite(g) || saturates(g, kGyroSatDps)) {
-      sat |= uint8_t(kSatGyroX << i);
-      if (!isfinite(g)) g = 0.0f;
-    }
-    slot.accelMps2[i] = a * kGToMps2;
-    slot.gyroRadS[i] = g * kDpsToRad;
+    slot.accelMps2[i] = accel[i];
+    slot.gyroRadS[i] = gyro[i];
   }
   slot.tMs = tMs;
   slot.satFlags = sat;

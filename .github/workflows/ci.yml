@@ -37,6 +37,7 @@ jobs:
             firmware/host-tests/contract_golden_test.cpp \
             firmware/recoil-tracker/contract_framing.cpp \
             firmware/recoil-tracker/sha256.cpp \
+            firmware/recoil-tracker/sample_sanitizer.cpp \
             -o build/contract_golden_test
           ./build/contract_golden_test protocol/golden
 

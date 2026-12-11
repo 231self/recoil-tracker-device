@@ -69,8 +69,9 @@ class Service {
   // Updates the record-summary claim ("<count>:<hash>").
   void setRecordSummary(uint32_t recordCount, const char* contentHash65);
 
-  // Updates identity's fifoOverflows counter (monotonic per boot).
+  // Updates identity's diagnostic counters (monotonic per boot).
   void setFifoOverflows(uint32_t fifoOverflows);
+  void setDiscardedChunks(uint32_t discardedChunks);
 
   // Fragments one SyncChunk JSON (or the terminal marker when len == 0)
   // per protocol/gatt-binding.md: header "#<chunkIndex>|<totalLen>|"
@@ -88,9 +89,10 @@ class Service {
   char firmware_[32] = {};
   int32_t algorithmVersion_ = 0;
   uint32_t fifoOverflows_ = 0;
+  uint32_t discardedChunks_ = 0;
 
   BLEService service_{kServiceUuid};
-  BLEStringCharacteristic identityChar_{kIdentityCharUuid, BLERead, 160};
+  BLEStringCharacteristic identityChar_{kIdentityCharUuid, BLERead, 256};
   BLEStringCharacteristic sessionChar_{kSessionCharUuid, BLERead, 64};
   BLEStringCharacteristic summaryChar_{kSummaryCharUuid, BLERead, 96};
   BLECharacteristic recordsChar_{kRecordsCharUuid, BLENotify, 32};

@@ -57,12 +57,13 @@ bool parseQuoted(const char* json, const char* key, char* out, size_t cap) {
 }  // namespace
 
 void Service::writeIdentity() {
-  char identity[160];
+  char identity[256];
   snprintf(identity, sizeof identity,
            "{\"deviceId\":\"%s\",\"model\":\"%s\",\"firmware\":\"%s\","
-           "\"algorithmVersion\":%ld,\"fifoOverflows\":%lu}",
+           "\"algorithmVersion\":%ld,\"fifoOverflows\":%lu,"
+           "\"discardedChunks\":%lu}",
            deviceId_, kDeviceModel, firmware_, (long)algorithmVersion_,
-           (unsigned long)fifoOverflows_);
+           (unsigned long)fifoOverflows_, (unsigned long)discardedChunks_);
   identityChar_.writeValue(identity);
 }
 
@@ -72,6 +73,7 @@ bool Service::begin(const char* firmwareVersion, const char* sessionId,
   snprintf(firmware_, sizeof firmware_, "%s", firmwareVersion);
   algorithmVersion_ = algorithmVersion;
   fifoOverflows_ = 0;
+  discardedChunks_ = 0;
   writeIdentity();
 
   setSessionId(sessionId);
@@ -169,6 +171,12 @@ void Service::setRecordSummary(uint32_t recordCount, const char* contentHash65) 
 void Service::setFifoOverflows(uint32_t fifoOverflows) {
   if (fifoOverflows == fifoOverflows_) return;
   fifoOverflows_ = fifoOverflows;
+  writeIdentity();
+}
+
+void Service::setDiscardedChunks(uint32_t discardedChunks) {
+  if (discardedChunks == discardedChunks_) return;
+  discardedChunks_ = discardedChunks;
   writeIdentity();
 }
 

@@ -33,7 +33,7 @@ Scheme: `54524bXX-<contractVersion>-4000-8000-54524b53594e`
 UTF-8 JSON:
 
 ```json
-{"deviceId":"…","model":"…","firmware":"…","algorithmVersion":N,"fifoOverflows":N}
+{"deviceId":"…","model":"…","firmware":"…","algorithmVersion":N,"fifoOverflows":N,"discardedChunks":N}
 ```
 
 - `deviceId` — stable per-device identifier (factory-derived, no secrets).
@@ -45,6 +45,9 @@ UTF-8 JSON:
 - `fifoOverflows` — running count of detected IMU capture gaps (FIFO
   overrun / loop stall inferred from sample-timestamp gaps) for diagnostics;
   monotonic for the boot.
+- `discardedChunks` — running count of chunks the firmware refused to send
+  because serialization failed (e.g. a non-finite sample value); such a
+  chunk is discarded whole and never transmitted; monotonic for the boot.
 
 ### 02 session (READ only — the app never writes)
 

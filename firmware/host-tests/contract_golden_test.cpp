@@ -14,6 +14,7 @@
 //   ./build/contract_golden_test [protocol/golden]
 // Exit 0 = all checks pass.
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -21,6 +22,7 @@
 #include <string>
 
 #include "contract_framing.h"
+#include "sample_sanitizer.h"
 
 namespace {
 
@@ -236,6 +238,107 @@ void testSessionRecordHash() {
         "record-summary session hash == golden contentHash (1 segment)", hex);
 }
 
+// Live-bug regression: a non-finite sample value must make the WHOLE
+// serialization fail (the caller discards the chunk) and the partial
+// buffer must never contain an empty slot (",,").
+void testNonFiniteChunkDiscarded() {
+  static float accel[] = {0.1f, 0.2f, 9.81f, NAN, 0.0f, 9.79f};
+  static const float gyro[] = {0.01f, -0.02f, 1.5f, 0.02f, -0.01f, 0.4f};
+  contract::SegmentRecord seg = makeGoldenSegment();
+  seg.samples.accel = accel;
+  seg.samples.gyro = gyro;
+
+  static char out[4096];
+  memset(out, 0, sizeof out);
+  int len = contract::serializeSegments(&seg, 1, out, sizeof out);
+  check(len == -1, "non-finite accel -> serializeSegments returns failure");
+  check(strstr(out, ",,") == nullptr,
+        "failed buffer never contains an empty slot (',,')", out);
+
+  static const float accelOk[] = {0.1f, 0.2f, 9.81f, -0.3f, 0.0f, 9.79f};
+  static float gyroInf[] = {0.01f, -0.02f, INFINITY, 0.02f, -0.01f, 0.4f};
+  seg.samples.accel = accelOk;
+  seg.samples.gyro = gyroInf;
+  contract::SyncChunk chunk;
+  chunk.sessionId = "sess-abc";
+  chunk.chunkIndex = 0;
+  chunk.segments = &seg;
+  chunk.segmentCount = 1;
+  memset(out, 0, sizeof out);
+  len = contract::serializeChunk(chunk, out, sizeof out);
+  check(len == -1, "Inf gyro -> serializeChunk DISCARDED (returns failure)");
+  check(strstr(out, ",,") == nullptr,
+        "discarded chunk buffer never contains an empty slot", out);
+
+  // sampleRateHz garbage must fail the chunk the same way.
+  seg.samples.gyro = gyro;
+  seg.samples.sampleRateHz = NAN;
+  memset(out, 0, sizeof out);
+  len = contract::serializeChunk(chunk, out, sizeof out);
+  check(len == -1, "non-finite sampleRateHz -> serializeChunk discarded");
+}
+
+// Live-bug regression: sanitize at the capture boundary — reject
+// non-finite, clamp out-of-range, leave in-range samples untouched.
+void testSanitizeSample() {
+  capture::SanitizeLimits limits;
+
+  float a[3] = {1.0f, NAN, 3.0f};
+  float g[3] = {0.0f, 0.0f, 0.0f};
+  check(!capture::sanitizeSample(a, g, limits, nullptr),
+        "sanitize rejects NaN component");
+
+  a[1] = 1.0f;
+  g[2] = INFINITY;
+  check(!capture::sanitizeSample(a, g, limits, nullptr),
+        "sanitize rejects Inf component");
+
+  uint8_t sat = 0;
+  a[0] = 100.0f;
+  a[1] = -100.0f;
+  a[2] = 5.0f;
+  g[0] = 0.0f;
+  g[1] = 1000.0f;
+  g[2] = -0.5f;
+  check(capture::sanitizeSample(a, g, limits, &sat),
+        "finite out-of-range sample accepted after clamp");
+  check(a[0] == limits.accelMps2 && a[1] == -limits.accelMps2,
+        "accel clamped to configured range");
+  check(a[2] == 5.0f, "in-range accel component untouched");
+  check(g[1] == limits.gyroRadS, "gyro clamped to configured range");
+  check((sat & capture::kSatAccelX) && (sat & capture::kSatAccelY) &&
+            (sat & capture::kSatGyroY),
+        "clamped components set sat flags");
+
+  float a2[3] = {0.1f, -9.8f, 38.0f};
+  float g2[3] = {0.01f, -33.0f, 0.0f};
+  float a2copy[3];
+  float g2copy[3];
+  memcpy(a2copy, a2, sizeof a2);
+  memcpy(g2copy, g2, sizeof g2);
+  sat = 0;
+  check(capture::sanitizeSample(a2, g2, limits, &sat),
+        "in-range sample accepted");
+  check(memcmp(a2, a2copy, sizeof a2) == 0 &&
+            memcmp(g2, g2copy, sizeof g2) == 0 && sat == 0,
+        "in-range sample bitwise untouched, no flags");
+}
+
+// Live-bug regression: the timestamp grid stays monotonic through
+// reordering and counts only real forward losses (segmentation's gap
+// check depends on this — see imu_capture).
+void testStampGridMonotonic() {
+  capture::StampGrid grid;
+  uint32_t gaps = 0;
+  check(grid.stamp(100, 4, &gaps) == 100, "first stamp passes through");
+  check(grid.stamp(50, 4, &gaps) == 100, "backward stamp clamped to previous");
+  check(grid.stamp(101, 4, &gaps) == 101, "in-order stamp passes through");
+  check(grid.stamp(110, 4, &gaps) == 110 && gaps == 1,
+        "forward jump beyond threshold counted as gap");
+  check(grid.stamp(112, 4, &gaps) == 112 && gaps == 1,
+        "small step not counted as gap");
+}
+
 int main(int argc, char** argv) {
   const char* goldenDir = argc > 1 ? argv[1] : nullptr;
 
@@ -245,6 +348,9 @@ int main(int argc, char** argv) {
   testChunkEnvelope();
   testChunkFileBytes(goldenDir);
   testSessionRecordHash();
+  testNonFiniteChunkDiscarded();
+  testSanitizeSample();
+  testStampGridMonotonic();
 
   if (failures == 0) {
     std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);
