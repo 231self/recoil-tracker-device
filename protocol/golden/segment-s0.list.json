@@ -1,0 +1,1 @@
+[{"segmentId":"s0","label":"recoil","tStartMs":1000,"tEndMs":1060,"algorithmVersion":3,"samples":{"sampleRateHz":1600.0,"accel":[0.1,0.2,9.81,-0.3,0.0,9.79],"gyro":[0.01,-0.02,1.5,0.02,-0.01,0.4]}}]

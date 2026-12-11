@@ -1,0 +1,19 @@
+{
+  "labelEnumVersion": 1,
+  "description": "Canonical label enum of the tracker sync contract (contractVersion 1). One enum, one set of canonical wire names, interpreted identically by firmware and app. labelEnumVersion is bumped whenever a member is added/removed or a canonicalName changes. unknown is neither a recoil event nor a non-recoil class.",
+  "labels": [
+    { "canonicalName": "recoil", "kind": "recoil" },
+    { "canonicalName": "tremor", "kind": "non-recoil" },
+    { "canonicalName": "trigger-press", "kind": "non-recoil" },
+    { "canonicalName": "rack", "kind": "non-recoil" },
+    { "canonicalName": "mag-change", "kind": "non-recoil" },
+    { "canonicalName": "holster", "kind": "non-recoil" },
+    { "canonicalName": "bump", "kind": "non-recoil" },
+    { "canonicalName": "unknown", "kind": "unknown" }
+  ],
+  "kinds": {
+    "recoil": "recoil event",
+    "non-recoil": "non-recoil class",
+    "unknown": "neither a recoil event nor a non-recoil class"
+  }
+}

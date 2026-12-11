@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/231self/recoil-tracker-device/main/protocol/sync-contract.schema.json",
+  "title": "Tracker sync contract v1 wire envelope",
+  "description": "Normative JSON Schema for the tracker sync contract (contractVersion 1), owned by the device repo; see openspec/changes/add-glock-magazine-baseplate-recoil-tracker/specs/tracker-sync-contract/spec.md. encodeDefaults semantics: the contract encoder always encodes every field (no omitted defaults), so every object below requires all of its properties and rejects unknown ones. Canonical label names are versioned separately in label-enum.json (labelEnumVersion). Root accepts one envelope document or the canonical hash preimage (the segments array that contentHash is computed over).",
+  "oneOf": [
+    { "$ref": "#/$defs/SessionRecord" },
+    { "$ref": "#/$defs/SyncChunk" },
+    { "$ref": "#/$defs/SyncAck" },
+    { "$ref": "#/$defs/SegmentsHashPreimage" }
+  ],
+  "$defs": {
+    "SessionId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique session id; SessionRecord, SyncChunk, and SyncAck for one transfer must agree on it."
+    },
+    "ContentHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256, lowercase hex, over the exact UTF-8 bytes of the canonical JSON of the chunk's segments array (compact, declaration order, every field always encoded). See golden/ for pinned vectors."
+    },
+    "PhoneClockAnchor": {
+      "type": "object",
+      "description": "Wall-clock anchor recorded at sync: where the tracker's monotonic session start sits on the phone's wall clock, and how fast the tracker clock drifts relative to it.",
+      "properties": {
+        "offsetMs": {
+          "type": "integer",
+          "description": "Phone wall-clock time (epoch ms) of tracker session start, i.e. phoneNow - trackerElapsedMs."
+        },
+        "driftMsPerMinute": {
+          "type": "number",
+          "description": "Estimated tracker-clock drift relative to the phone clock, in milliseconds per minute."
+        }
+      },
+      "required": ["offsetMs", "driftMsPerMinute"],
+      "additionalProperties": false
+    },
+    "SessionRecord": {
+      "type": "object",
+      "description": "Identity of one capture session plus its clock anchor.",
+      "properties": {
+        "sessionId": { "$ref": "#/$defs/SessionId" },
+        "phoneClockAnchor": { "$ref": "#/$defs/PhoneClockAnchor" }
+      },
+      "required": ["sessionId", "phoneClockAnchor"],
+      "additionalProperties": false
+    },
+    "IMUSamples": {
+      "type": "object",
+      "description": "Full-rate IMU samples for one segment. accel and gyro are flat arrays of interleaved per-axis values (x0, y0, z0, x1, y1, z1, ...) so the two arrays are index-paired sample by sample and each holds 3 * sampleCount values. Lossless sync keeps every sample.",
+      "properties": {
+        "sampleRateHz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Sample rate in Hz."
+        },
+        "accel": {
+          "type": "array",
+          "items": { "type": "number" },
+          "description": "Interleaved x, y, z accelerations in m/s^2."
+        },
+        "gyro": {
+          "type": "array",
+          "items": { "type": "number" },
+          "description": "Interleaved x, y, z angular rates in rad/s, index-paired with accel."
+        }
+      },
+      "required": ["sampleRateHz", "accel", "gyro"],
+      "additionalProperties": false
+    },
+    "SegmentRecord": {
+      "type": "object",
+      "description": "One labeled motion segment in the tracker clock domain (milliseconds since session start on the tracker's monotonic clock; tEndMs >= tStartMs). Provenance: the algorithmVersion that produced the label travels with the full-rate samples, so reprocessing is distinguishable while the raw record stays unchanged.",
+      "properties": {
+        "segmentId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique id of the segment within the session."
+        },
+        "label": {
+          "type": "string",
+          "enum": ["recoil", "tremor", "trigger-press", "rack", "mag-change", "holster", "bump", "unknown"],
+          "description": "Canonical wire name from label-enum.json (labelEnumVersion 1); unknown is neither a recoil event nor a non-recoil class."
+        },
+        "tStartMs": {
+          "type": "integer",
+          "description": "Segment window start, ms since session start on the tracker monotonic clock."
+        },
+        "tEndMs": {
+          "type": "integer",
+          "description": "Segment window end, ms since session start on the tracker monotonic clock; >= tStartMs."
+        },
+        "algorithmVersion": {
+          "type": "integer",
+          "description": "Detection-config/algorithm version that produced this label (provenance stamp)."
+        },
+        "samples": { "$ref": "#/$defs/IMUSamples" }
+      },
+      "required": ["segmentId", "label", "tStartMs", "tEndMs", "algorithmVersion", "samples"],
+      "additionalProperties": false
+    },
+    "SegmentsHashPreimage": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SegmentRecord" },
+      "description": "Canonical JSON hash preimage: contentHash = SHA-256 (lowercase hex) over the exact UTF-8 bytes of this array as encoded by the contract (compact, declaration order, every field always encoded). The empty list hashes to 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945; see golden/."
+    },
+    "SyncChunk": {
+      "type": "object",
+      "description": "One chunk of the chunked, acknowledged transfer envelope; buffered until acknowledged so transfer resumes exactly once after a disconnect.",
+      "properties": {
+        "sessionId": { "$ref": "#/$defs/SessionId" },
+        "chunkIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Zero-based chunk index within the session transfer."
+        },
+        "segments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SegmentRecord" },
+          "description": "Records in this chunk (empty chunks are legal and still hash)."
+        },
+        "recordCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of records in this chunk (== segments.length); echoed by SyncAck for integrity checking."
+        },
+        "contentHash": { "$ref": "#/$defs/ContentHash" }
+      },
+      "required": ["sessionId", "chunkIndex", "segments", "recordCount", "contentHash"],
+      "additionalProperties": false
+    },
+    "SyncAck": {
+      "type": "object",
+      "description": "Per-chunk acknowledgement sent back to the tracker: repeats the chunk's record count and content hash so both sides detect loss or corruption, and states whether the chunk was accepted (received exactly once) so transfer can resume after a disconnect.",
+      "properties": {
+        "sessionId": { "$ref": "#/$defs/SessionId" },
+        "chunkIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chunk index being acknowledged."
+        },
+        "recordCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Echo of the chunk's record count."
+        },
+        "contentHash": { "$ref": "#/$defs/ContentHash" },
+        "accepted": {
+          "type": "boolean",
+          "description": "True if the chunk was received exactly once and accepted."
+        }
+      },
+      "required": ["sessionId", "chunkIndex", "recordCount", "contentHash", "accepted"],
+      "additionalProperties": false
+    }
+  }
+}
