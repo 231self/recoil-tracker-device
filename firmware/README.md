@@ -56,14 +56,20 @@ send finishes). The JSON never contains a leading `#` outside strings and
 generated ids are `[A-Za-z0-9_-]`, so a notification starting with `#` is
 unambiguously a header.
 
-Sends are **paced and asynchronous** (`queueChunk` + `pumpTx`): at most
-one fragment goes out per loop pass after an adaptive interval (starts at
-30 ms, backs off when a send blocks in the BLE stack, speeds up to a 5 ms
-floor when sends are fast), and the send offset is retained across passes —
-a transfer resumes by itself and never needs a resume command mid-send
-(resume stays for true disconnect recovery). Blocked/failed sends are
-counted in identity's `txStalls`; current progress prints in the heartbeat
-(`tx=<bytes>/<state>`).
+Sends are **queued unconditionally and paced asynchronously**
+(`queueChunk` + `pumpTx` over the pure `tx_pump.*` state machine): a chunk
+built while **no central is present is still queued**, and transmission
+starts by itself once a central connects and subscribes to record-data —
+gating the queue on connection was a real bug (the sender stayed dead for
+chunks built offline). At most one fragment goes out per loop pass after an
+adaptive interval (starts at 30 ms, backs off when a send blocks in the
+BLE stack, speeds up to a 5 ms floor when sends are fast), and the send
+offset is retained across passes and reconnects — no resume command is
+needed to start or continue a transfer (resume stays for re-sending from
+an index). Blocked/failed sends are counted in identity's `txStalls`; the
+heartbeat prints `tx=<state>/<fragmentsSent>/<bytesSent>` with state one
+of `idle|queued|blocked|waiting-cccd|sending|sent|err` plus `txAttempts`,
+so the pump's readiness reason is readable from a single heartbeat line.
 
 ### Record-summary semantics
 
@@ -94,9 +100,12 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
 capture rate** (a flat `rate` far below that means the drain path is
 starving; the old `drained` field was a per-loop-pass count and could not
-prove throughput). The heartbeat also prints ring fill, drops, saturation,
-segments, chunk/tx state, `fifoOverflows`, `nonFinite`, and
-`discardedChunks`.
+prove throughput). Sender health is equally direct: `tx=<state>/<fragments
+sent>/<bytes sent>` (state = `idle|queued|blocked|waiting-cccd|sending|
+sent|err` — `blocked` means no central, `waiting-cccd` means subscribed
+notify is missing) plus `txAttempts` and `txStalls`. The heartbeat also
+prints ring fill, drops, saturation, segments, chunk state,
+`fifoOverflows`, `nonFinite`, and `discardedChunks`.
 
 ## Capture
 

@@ -41,6 +41,18 @@ jobs:
             -o build/contract_golden_test
           ./build/contract_golden_test protocol/golden
 
+      - name: TX pump state-machine tests (host)
+        # Unit tests for the record-data fragment pump (queue regardless of
+        # connection, self-start on connect+subscribe, offset survives
+        # reconnect, readiness states).
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/tx_pump_test.cpp \
+            firmware/recoil-tracker/tx_pump.cpp \
+            -o build/tx_pump_test
+          ./build/tx_pump_test
+
   renode-check:
     runs-on: ubuntu-latest
     steps:

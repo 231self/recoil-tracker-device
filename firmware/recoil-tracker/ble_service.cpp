@@ -64,7 +64,7 @@ void Service::writeIdentity() {
            "\"discardedChunks\":%lu,\"txStalls\":%lu}",
            deviceId_, kDeviceModel, firmware_, (long)algorithmVersion_,
            (unsigned long)fifoOverflows_, (unsigned long)discardedChunks_,
-           (unsigned long)txStalls_);
+           (unsigned long)txStallsMirror_);
   identityChar_.writeValue(identity);
 }
 
@@ -75,7 +75,8 @@ bool Service::begin(const char* firmwareVersion, const char* sessionId,
   algorithmVersion_ = algorithmVersion;
   fifoOverflows_ = 0;
   discardedChunks_ = 0;
-  txStalls_ = 0;
+  txStallsMirror_ = 0;
+  pump_.cancel();
   writeIdentity();
 
   setSessionId(sessionId);
@@ -183,98 +184,73 @@ void Service::setDiscardedChunks(uint32_t discardedChunks) {
 }
 
 void Service::setTxStalls(uint32_t txStalls) {
-  if (txStalls == txStalls_) return;
-  txStalls_ = txStalls;
+  if (txStalls == txStallsMirror_) return;
+  txStallsMirror_ = txStalls;
   writeIdentity();
 }
 
 void Service::queueChunk(const char* json, size_t len, uint32_t chunkIndex) {
-  // Starts (or restarts) an async send. The payload pointer must stay
+  // Queue REGARDLESS of connection state: readiness (connected +
+  // subscribed) is evaluated by pumpTx() every loop pass, so a chunk
+  // built while no central is present starts transmitting by itself once
+  // a central connects and subscribes. The payload pointer must stay
   // valid until txActive() goes false (chunkBuf is static; the terminal
   // marker uses a literal).
-  txJson_ = json;
-  txTotal_ = len;
-  txChunkIndex_ = chunkIndex;
-  txOffset_ = 0;
-  txHeaderPending_ = true;
-  txActive_ = true;
-  // First fragment goes out on the next pumpTx() pass.
-  txLastSendUs_ = micros() - txIntervalUs_;
+  pump_.queue(json, len, chunkIndex, micros());
 }
 
-bool Service::sendNextFragment() {
+void Service::cancelTx() { pump_.cancel(); }
+
+TxPumpInputs Service::pumpInputs() {
+  return TxPumpInputs{BLE.connected(), recordsChar_.subscribed(), micros()};
+}
+
+const char* Service::txState() {
+  TxPumpInputs in = pumpInputs();
+  in.nowUs = 0;  // state() ignores pacing time
+  return pump_.stateName(in);
+}
+
+bool Service::sendNextFragment(const TxPump::Plan& plan) {
   // protocol/gatt-binding.md record-data framing: the header
   // "#<chunkIndex>|<totalLen>|" shares the first fragment with the first
   // payload bytes; later fragments are raw continuation bytes. A chunk
   // with totalLen 0 is the terminal transfer marker (header only).
-  char fragment[kFragmentBytes + 1];
+  char fragment[TxPump::kFragmentBytes + 1];
+  size_t offset = 0;
 
-  if (txHeaderPending_) {
-    int hlen = snprintf(fragment, sizeof fragment, "#%lu|%lu|",
-                        (unsigned long)txChunkIndex_,
-                        (unsigned long)txTotal_);
-    if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) {
-      txActive_ = false;  // defensive: header can never fit
-      return false;
-    }
-    size_t take = txTotal_ - txOffset_;
-    if (take > kFragmentBytes - size_t(hlen)) {
-      take = kFragmentBytes - size_t(hlen);
-    }
-    memcpy(fragment + hlen, txJson_ + txOffset_, take);
-    // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with
-    // the CCCD enabled sends the notification; 0 means no peer.
-    int written = recordsChar_.writeValue(
-        static_cast<const void*>(fragment), int(size_t(hlen) + take));
-    if (written <= 0) return false;
-    txOffset_ += take;
-    txHeaderPending_ = false;
-    return true;
+  if (plan.header) {
+    int hlen = pump_.buildHeader(fragment, sizeof fragment);
+    if (hlen < 0) return false;  // Err already marked on the pump
+    offset = size_t(hlen);
+  }
+  if (plan.payloadBytes > 0) {
+    memcpy(fragment + offset, plan.payload, plan.payloadBytes);
+    offset += plan.payloadBytes;
   }
 
-  size_t take = txTotal_ - txOffset_;
-  if (take > kFragmentBytes) take = kFragmentBytes;
-  int written = recordsChar_.writeValue(
-      static_cast<const void*>(txJson_ + txOffset_), int(take));
-  if (written <= 0) return false;
-  txOffset_ += take;
-  return true;
+  // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with the
+  // CCCD enabled sends the notification; 0 means no peer. The fragment is
+  // addressed to the record-data characteristic handle only.
+  int written = recordsChar_.writeValue(static_cast<const void*>(fragment),
+                                        int(offset));
+  return written == int(offset);
 }
 
 void Service::pumpTx() {
-  // Yield-and-continue: at most ONE fragment per loop pass, paced by
-  // txIntervalUs_, so the capture drain / heartbeat / control handling
-  // keep running during a multi-second transfer and the BLE stack's TX
-  // credit pool (HCI.sendAclPkt busy-waits when exhausted) never empties.
-  if (!txActive_) return;
-  if (!BLE.connected() || !recordsChar_.subscribed()) return;  // pause, offset kept
-  uint32_t now = micros();
-  if (now - txLastSendUs_ < txIntervalUs_) return;
+  // Yield-and-continue: at most ONE fragment per loop pass, paced by the
+  // pump's adaptive interval, so capture drain / heartbeat / control keep
+  // running during a multi-second transfer and the BLE stack's TX credit
+  // pool (HCI.sendAclPkt busy-waits when exhausted) never empties.
+  if (!pump_.active()) return;
+  TxPumpInputs in = pumpInputs();
+  if (!pump_.shouldAttempt(in)) return;  // blocked / waiting-cccd / pacing
 
+  TxPump::Plan plan = pump_.plan();
   uint32_t t0 = micros();
-  bool sent = sendNextFragment();
+  bool sent = sendNextFragment(plan);
   uint32_t dt = micros() - t0;
-  txLastSendUs_ = micros();
-
-  if (!sent) {
-    txStalls_++;  // peer vanished mid-send; retry the same offset next pass
-    return;
-  }
-  if (dt >= kTxStallThresholdUs) {
-    // The send blocked inside the library's TX-credit wait — back off.
-    txStalls_++;
-    txIntervalUs_ *= 2;
-    if (txIntervalUs_ > kTxMaxIntervalUs) txIntervalUs_ = kTxMaxIntervalUs;
-    txFastStreak_ = 0;
-  } else if (++txFastStreak_ >= kTxFastShrinkStreak) {
-    txIntervalUs_ /= 2;
-    if (txIntervalUs_ < kTxMinIntervalUs) txIntervalUs_ = kTxMinIntervalUs;
-    txFastStreak_ = 0;
-  }
-
-  if (!txHeaderPending_ && txOffset_ >= txTotal_) {
-    txActive_ = false;  // whole chunk queued (awaiting SyncAck)
-  }
+  pump_.commit(sent, dt);
 }
 
 }  // namespace ble

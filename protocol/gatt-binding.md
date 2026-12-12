@@ -102,6 +102,12 @@ Contract `SyncChunk` JSON, **fragmented**:
 - **Terminal transfer marker** = a chunk with `totalLen` 0 (header only,
   no payload): the device sends `#<chunkIndex>|0|` when the session stops
   after at least one chunk has been transferred, marking end of transfer.
+- **Queue-and-send semantics:** the device queues every chunk regardless of
+  connection state. Transmission of a queued chunk starts **by itself** once
+  a central is connected and record-data is subscribed — no resume command
+  is needed to start a queued transfer, and the send offset survives
+  disconnects (an in-flight chunk continues on reconnect). `resume` remains
+  the app's way to re-send from a given index.
 
 ### 05 control (WRITE)
 

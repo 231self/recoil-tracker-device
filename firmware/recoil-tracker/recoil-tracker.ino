@@ -51,14 +51,16 @@ static const char kEmptyListHash[] =
     "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
 
 static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
-  if (bleService.connected()) {
-    bleService.queueChunk(json, len, index);  // paced async send (pumpTx)
-  } else {
-    Serial.print("chunk (offline) index=");
-    Serial.print(index);
-    Serial.print(" bytes=");
-    Serial.println(len);
-  }
+  // Queue UNCONDITIONALLY (bug fix): readiness (connected + subscribed)
+  // is evaluated by pumpTx() every loop pass, so a chunk built while no
+  // central is present starts transmitting by itself once a central
+  // connects and subscribes — gating the queue on connection here is what
+  // made the sender dead for chunks built offline.
+  bleService.queueChunk(json, len, index);
+  Serial.print("chunk queued index=");
+  Serial.print(index);
+  Serial.print(" bytes=");
+  Serial.println(len);
 }
 
 static void startSession() {
@@ -66,6 +68,7 @@ static void startSession() {
   sessionActive = true;
   chunkSeq = 0;
   chunkInFlight = false;
+  bleService.cancelTx();  // never let a stale queued send survive a restart
   capture::SegmenterConfig segConfig;
   segmenter.reset(segConfig);
 
@@ -298,9 +301,13 @@ void loop() {
     Serial.print(" discChunks=");
     Serial.print(discardedChunks);
     Serial.print(" tx=");
-    Serial.print(bleService.txProgress());
+    Serial.print(bleService.txState());  // readiness reason, one line
     Serial.print("/");
-    Serial.print(bleService.txActive() ? "sending" : "idle");
+    Serial.print(bleService.txFragmentsSent());
+    Serial.print("/");
+    Serial.print(bleService.txBytesSent());
+    Serial.print(" txAttempts=");
+    Serial.print(bleService.txAttempts());
     Serial.print(" txStalls=");
     Serial.print(bleService.txStalls());
     Serial.print(" imu=");
