@@ -96,8 +96,9 @@ available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
 self-check (`SELF_CHECK_OK empty-list 4f53cda1…` and
-`SELF_CHECK_OK drain-batch-us=…` — the drain-path batch-load timing),
-session events, and a
+`SELF_CHECK_OK drain-batch-us=… tries=… twi=…` — the drain-path
+batch-load timing, clock-repair attempts, and TWI FREQUENCY register
+readback), session events, and a
 5-second heartbeat. Throughput is visible directly: `rate=` is the number
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
 capture rate** (a flat `rate` far below that means the drain path is
@@ -110,7 +111,12 @@ prints ring fill, drops, saturation, segments, the last segment's onset
 trigger as `trigger=<axis|yaw|pitch|none>` (`axis` = any accelerometer-axis
 onset — rearward/lateral/vertical; `yaw`/`pitch` = rate onsets; `none` = no
 segment yet this session), chunk state,
-`fifoOverflows`, `nonFinite`, and `discardedChunks`.
+`fifoOverflows`, `nonFinite`, `discardedChunks`, and the drain-path
+probes `drain=<fast>/<fb>/<fail>` (which path loaded batches since the
+last heartbeat), `batchUs=<µs>` (last successful batch load — bus-clock
+probe: ~5500 = 400 kHz, ~19000 = 100 kHz), `pass=<n>` (loop passes
+since the last heartbeat → avg pass period = 5000/pass ms), and
+`pin=<ok|fail>` (the boot INT1 level-gate state).
 
 ## Capture
 
@@ -121,7 +127,7 @@ segment yet this session), chunk state,
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, two rounds):**
+- **Drain (bulk path — gap report P0-3 fix, three rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -133,33 +139,51 @@ segment yet this session), chunk state,
      100 kHz default. Fixed with the multi-batch bulk loop +
      `Wire1.setClock(400000)` **after** `imu.begin()` (the library
      `begin()` recreates the mbed I2C object).
-  2. **Round 2 (819/s → target 1600/s):** the bench still read
-     `rate=` **4096 per 5 s = 819/s** (a real count — `rateAccum` is
-     `uint32_t` end-to-end; no metric cap). One `accelerationAvailable()`
-     batch load = **3 register reads = 6 I2C transactions** and costs
-     `B = window/512 ∈ [9.77, 10.23]` ms. A 100 kHz bus is *eliminated*
-     by arithmetic: with the driver's 450 µs advanced-power-save delays
-     active (`aps_status` stays `ENABLE` — nothing disables it), a
-     100 kHz batch would cost ≥ 11.3 ms → ≤ 709/s → ≤ 3713/5 s < 4096,
-     so the 400 kHz clock **is** effective (2.42 ms wire time at
-     410.256 kbps) and the residual ≈ 6.00 ms is fixed cost ≈ **1 ms ×
-     the 6 transactions** on this mbed/nrfx path. The batch budget at
-     1600 Hz paired is 5 ms — six transactions can never fit.
-     **Fix:** the stock `DRDY → INT1` mapping is dropped (FIFO capture
-     never uses data-ready interrupts), so INT1 is a **pure non-latched
-     FWM level**, and the watermark is raised to the drain batch
-     (**16 pairs / 192 B**): pin-high then guarantees a full batch,
-     which loads with **one register read (2 transactions)**. The
-     library `available()` stays as the fallback when the pin gate fails
-     boot verification (the stock 96-byte watermark is restored then).
-     `push()` spaces stamps by the actual batch size.
-  - **Boot self-check:** `SELF_CHECK_OK drain-batch-us=<t>` prints the
-    measured fast-path batch load once at boot (budget: **≤ 10000 µs** =
-    16 pairs of sensor time at 1600 Hz; ≈ 10000 would mean the bus is
-    back at 100 kHz). It is a boot line, not a heartbeat field.
-  **Expected after round 2: capacity ≈ 2300 samples/s → `rate=` ≈ 8000
-  per 5 s heartbeat and `fifoOverflows` ≈ 0 — implemented and
-  host/compile-verified, pending the bench round (not
+  2. **Round 2 (819/s → 742/s):** replaced the library's 6-transaction
+     `available()` gate with a watermark fast path: the stock
+     `DRDY → INT1` mapping is dropped (FIFO capture never uses it) so
+     INT1 is a **pure non-latched FWM level**, the watermark is raised
+     to the drain batch (**16 pairs / 192 B**), and pin-high gates ONE
+     register read (2 transactions). `available()` stays as the
+     fallback when the pin gate fails boot verification (the stock
+     96-byte watermark is restored then), and `push()` spaces stamps by
+     the actual batch size. The bench read **3712 per 5 s = 742/s** —
+     and the round-2 report's "100 kHz is eliminated by arithmetic"
+     claim was **wrong** (it assumed the driver's 450 µs APS delays
+     were active; the load times below say they are not).
+  3. **Round 3 (root cause: the bus never left ~100 kHz):** byte-rate
+     arithmetic on both post-fix rounds:
+     - round-1 `available()` load: ~103 byte-times in 9.77 ms ≈ 95 kbit/s
+     - round-2 fast load: ~195 byte-times in 21.5 ms ≈ 86 kbit/s
+       (16 pairs per 21.55 ms = 742/s exactly)
+     both ≈ **100 kHz nominal** → raw 11.1 kB/s → **926 pairs/s hard
+     ceiling** (≤ 4630 per 5 s): `rate=` ≈ 8000 is *impossible* on a
+     100 kHz bus; at 400 kHz the ceiling is ≈ 3700 pairs/s. The static
+     `setClock` chain is verified correct end-to-end
+     (`MbedI2C::setClock → mbed::I2C::frequency → i2c_frequency` maps
+     400000 → K400 = `0x06680000`, matching `nrf52840_bitfields.h`
+     "400 kbps (actual 410.256 kbps)", stored with a reconfigure flag
+     that every `i2c_read`/`i2c_write` forces → `nrfx_twi_init` applies
+     it), so the failure is dynamic — pinned by probes instead of
+     guesses this round:
+     - **Boot line:** `SELF_CHECK_* drain-batch-us=<t> tries=<n>
+       twi=<twi0>/<twi1>` — the self-check now **repairs** a slow bus
+       (rebuilds Wire1 with `end()+begin()+setClock`, one attempt; every
+       measured batch is delivered, probes lose no data) and prints the
+       **FREQUENCY register readback**: `0x1980000` = 100 kHz,
+       `0x6680000` = 400 kHz (TWI0 @0x40003000, TWI1 @0x40004000,
+       FREQUENCY @+0x524 — `nrf52840.h`).
+     - **Heartbeat fields** (existing fields untouched): `drain=<fast>/
+       <fb>/<fail>` = which path loaded batches since the last
+       heartbeat (fast path / library fallback / fast attempt that
+       failed), `batchUs=<µs>` of the last successful load — **bus-clock
+       probe: ~5500 = 400 kHz, ~19000 = 100 kHz** — `pass=<n>` loop
+       passes since the last heartbeat (avg pass period = 5000/pass ms;
+       ~230 ⇒ ~21.6 ms passes ⇒ the pass-latency branch), and
+       `pin=<ok|fail>` (boot gate state).
+  **Expected once the bus runs at 400 kHz: `batchUs` ≈ 5000–5500,
+  `rate=` ≈ 8000 per 5 s heartbeat and `fifoOverflows` ≈ 0 —
+  implemented and host/compile-verified, pending the bench round (not
   hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
