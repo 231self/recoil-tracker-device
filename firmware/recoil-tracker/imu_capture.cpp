@@ -68,9 +68,11 @@ volatile bool watermarkFired = false;
 
 void onWatermarkInterrupt() { watermarkFired = true; }
 
-// Same gap threshold as segmentation's kMaxSampleGapMs: a forward jump
-// beyond this means samples were lost (FIFO overrun or loop stall).
-constexpr uint32_t kMaxSampleGapMs = 4;
+// A loss event = at least this many samples produced but never delivered
+// (125 ms at 1600 Hz). Larger than any recoverable FIFO backlog
+// (BMI270 holds ~170 sample pairs / ~106 ms), so drain jitter and queued
+// backlog never count — only samples overwritten before delivery do.
+constexpr uint32_t kLossEventSamples = 200;
 
 }  // namespace
 
@@ -81,10 +83,11 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
   pendingInBatch_ = poppedInBatch_ = 0;
   watermarkFired = false;
   stampGrid_ = capture::StampGrid{};
-  // fifoOverflows_ and hwStarted_ are boot-lifetime: never reset here.
-  // mbed Thread::start (inside onInterrupt) may only run once, so sensor
-  // init and interrupt arming happen on the first begin() only — session
-  // restarts must not re-run them.
+  lossDetector_.reset();  // data-loss events are per session (boot = session 0)
+  // hwStarted_ is boot-lifetime: never reset here. mbed Thread::start
+  // (inside onInterrupt) may only run once, so sensor init and interrupt
+  // arming happen on the first begin() only — session restarts must not
+  // re-run them.
 
   if (!hwStarted_) {
     if (!imu.begin()) {
@@ -147,9 +150,11 @@ void ImuCapture::push(const float accelG[3], const float gyroDps[3],
   uint32_t tMs = elapsed > spacing ? elapsed - spacing : 0;
 
   // Monotonic stamp: never before the previous sample (prevents the
-  // unsigned-gap wrap in segmentation); forward jumps >4 ms mean the FIFO
-  // overran or the loop stalled and are counted per boot as fifoOverflows.
-  tMs = stampGrid_.stamp(tMs, kMaxSampleGapMs, &fifoOverflows_);
+  // unsigned-gap wrap in segmentation).
+  tMs = stampGrid_.stamp(tMs);
+  // Discrete loss accounting: counts samples the FIFO never delivered
+  // (real overrun), independent of sanitize (they were delivered here).
+  lossDetector_.observe(tMs, kLossEventSamples);
 
   // SI conversion, then sanitize BEFORE anything touches the ring:
   // non-finite components reject the whole sample (dropped here; the ring

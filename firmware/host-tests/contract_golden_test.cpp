@@ -324,19 +324,69 @@ void testSanitizeSample() {
         "in-range sample bitwise untouched, no flags");
 }
 
-// Live-bug regression: the timestamp grid stays monotonic through
-// reordering and counts only real forward losses (segmentation's gap
-// check depends on this — see imu_capture).
+// Regression: the timestamp grid stays monotonic through reordering
+// (segmentation's unsigned gap check depends on this — see imu_capture).
 void testStampGridMonotonic() {
   capture::StampGrid grid;
-  uint32_t gaps = 0;
-  check(grid.stamp(100, 4, &gaps) == 100, "first stamp passes through");
-  check(grid.stamp(50, 4, &gaps) == 100, "backward stamp clamped to previous");
-  check(grid.stamp(101, 4, &gaps) == 101, "in-order stamp passes through");
-  check(grid.stamp(110, 4, &gaps) == 110 && gaps == 1,
-        "forward jump beyond threshold counted as gap");
-  check(grid.stamp(112, 4, &gaps) == 112 && gaps == 1,
-        "small step not counted as gap");
+  check(grid.stamp(100) == 100, "first stamp passes through");
+  check(grid.stamp(50) == 100, "backward stamp clamped to previous");
+  check(grid.stamp(101) == 101, "in-order stamp passes through");
+  check(grid.stamp(110) == 110, "forward stamp passes through");
+}
+
+// Regression: fifoOverflows semantics — discrete data-loss events only.
+// Drain jitter/backlog (samples delayed but delivered) must never count;
+// samples produced but never delivered count once per threshold quantum;
+// reset() zeroes the counter (session start / boot).
+void testLossDetector() {
+  const uint32_t kThreshold = 200;  // firmware value: 125 ms at 1600 Hz
+
+  // Healthy timeline: sample i stamped at ms = i*5/8 -> 1600 Hz exactly,
+  // deficit stays below 1 -> zero events.
+  capture::LossDetector healthy;
+  for (uint32_t i = 0; i < 10000; i++) {
+    healthy.observe((i * 5u) / 8u, kThreshold);
+  }
+  check(healthy.events == 0, "healthy 1600 Hz stream -> 0 loss events",
+        std::to_string(healthy.events));
+
+  // Drain stall WITH full backlog delivery: 1000 samples, then a 60 ms
+  // stall, then all 96 backlog samples delivered with drain-anchored
+  // stamps (jump together). Deficit peaks ~96 < 200 -> zero events.
+  capture::LossDetector stalled;
+  for (uint32_t i = 0; i < 1000; i++) {
+    stalled.observe((i * 5u) / 8u, kThreshold);
+  }
+  uint32_t stallStamp = (999u * 5u) / 8u + 60u;
+  for (uint32_t i = 0; i < 96; i++) {
+    stalled.observe(stallStamp, kThreshold);
+  }
+  check(stalled.events == 0,
+        "stall with full backlog delivered -> 0 loss events",
+        std::to_string(stalled.events));
+
+  // Real loss: 300 samples produced during a stall but NEVER delivered
+  // (FIFO overwrite); timeline jumps by 300/1.6 = 187 ms. First delivered
+  // sample after the stall sees deficit >= 200 -> exactly one event,
+  // then the baseline resyncs (no double counting).
+  capture::LossDetector lost;
+  for (uint32_t i = 0; i < 1000; i++) {
+    lost.observe((i * 5u) / 8u, kThreshold);
+  }
+  uint32_t lossStamp = (999u * 5u) / 8u + 187u;
+  lost.observe(lossStamp, kThreshold);
+  check(lost.events == 1, "300 samples never delivered -> exactly 1 event",
+        std::to_string(lost.events));
+  // Continue on the healthy timeline from the resync point: no more events.
+  for (uint32_t i = 0; i < 5000; i++) {
+    lost.observe(lossStamp + (i * 5u) / 8u, kThreshold);
+  }
+  check(lost.events == 1, "resync prevents double counting",
+        std::to_string(lost.events));
+
+  lost.reset();
+  check(lost.events == 0 && !lost.anchored,
+        "reset() zeroes the counter (session start / boot)");
 }
 
 int main(int argc, char** argv) {
@@ -351,6 +401,7 @@ int main(int argc, char** argv) {
   testNonFiniteChunkDiscarded();
   testSanitizeSample();
   testStampGridMonotonic();
+  testLossDetector();
 
   if (failures == 0) {
     std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);

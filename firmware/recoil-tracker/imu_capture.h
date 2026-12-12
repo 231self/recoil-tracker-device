@@ -46,9 +46,11 @@ class ImuCapture {
   size_t available() const;
   uint32_t droppedSamples() const { return dropped_; }
   uint32_t saturatedSamples() const { return saturated_; }
-  // Sample-timestamp gaps >4 ms (FIFO overrun or loop stall), monotonic
-  // for the boot; surfaced as identity's fifoOverflows (gatt-binding.md).
-  uint32_t fifoOverflows() const { return fifoOverflows_; }
+  // Discrete capture data-loss events: >= kLossEventSamples produced but
+  // never delivered (real FIFO overrun — drain jitter never counts).
+  // Zeroed at every session start (a boot starts a session); surfaced as
+  // identity's fifoOverflows (gatt-binding.md).
+  uint32_t fifoOverflows() const { return lossDetector_.events; }
   // Samples rejected by sanitizeSample (non-finite components) — dropped
   // before the ring so framing never sees them; boot-lifetime.
   uint32_t nonFiniteDropped() const { return nonFiniteDropped_; }
@@ -63,14 +65,16 @@ class ImuCapture {
   uint32_t sessionStartMs_ = 0;
   uint32_t dropped_ = 0;
   uint32_t saturated_ = 0;
-  uint32_t fifoOverflows_ = 0;  // boot-lifetime; not reset per session
-  uint32_t nonFiniteDropped_ = 0;
+  uint32_t nonFiniteDropped_ = 0;  // boot-lifetime; not reset per session
   bool hardwareOk_ = false;
   bool hwStarted_ = false;  // mbed interrupt thread starts only once
 
   // Monotonic timestamp grid (see capture::StampGrid): never stamps a
-  // sample before the previous one and counts real forward gaps.
+  // sample before the previous one.
   capture::StampGrid stampGrid_;
+  // Discrete data-loss detector feeding fifoOverflows() (see
+  // capture::LossDetector); reset per session.
+  capture::LossDetector lossDetector_;
 
   // FIFO batch drain bookkeeping (single-threaded, loop context).
   int pendingInBatch_ = 0;

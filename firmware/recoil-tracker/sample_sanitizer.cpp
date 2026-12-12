@@ -42,11 +42,7 @@ bool sanitizeSample(float accelMps2[3], float gyroRadS[3],
   return true;
 }
 
-uint32_t StampGrid::stamp(uint32_t rawMs, uint32_t maxGapMs,
-                          uint32_t* gapCount) {
-  if (have && rawMs > lastMs + maxGapMs && gapCount != nullptr) {
-    (*gapCount)++;  // forward jump: samples were lost before this one
-  }
+uint32_t StampGrid::stamp(uint32_t rawMs) {
   uint32_t out = rawMs;
   if (have && out < lastMs) {
     out = lastMs;  // never go backwards (drain reordering / re-anchoring)
@@ -55,5 +51,26 @@ uint32_t StampGrid::stamp(uint32_t rawMs, uint32_t maxGapMs,
   have = true;
   return out;
 }
+
+bool LossDetector::observe(uint32_t monotonicMs, uint32_t thresholdSamples) {
+  if (!anchored) {
+    anchored = true;
+    anchorMs = monotonicMs;
+    received = 0;
+  }
+  received++;
+  // Production timeline at the paired ODR: 1600 samples/s = 1 + ms*16/10.
+  uint32_t elapsed = monotonicMs - anchorMs;
+  uint32_t expected = 1u + elapsed + (elapsed * 6u) / 10u;
+  uint32_t deficit = expected > received ? expected - received : 0u;
+  if (deficit >= thresholdSamples) {
+    events++;
+    received = expected;  // count this loss once, resync the baseline
+    return true;
+  }
+  return false;
+}
+
+void LossDetector::reset() { *this = LossDetector{}; }
 
 }  // namespace capture

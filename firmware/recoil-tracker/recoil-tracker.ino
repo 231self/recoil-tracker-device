@@ -248,10 +248,10 @@ void loop() {
   // Capture -> ring buffer -> segmenter -> chunk framing.
   imuCapture.poll();
   ImuCapture::Sample sample;
-  size_t drained = 0;
+  static uint32_t rateAccum = 0;  // samples drained since last heartbeat
   static const capture::SanitizeLimits kBoundaryLimits;
   while (imuCapture.pop(sample)) {
-    drained++;
+    rateAccum++;
     if (!sessionActive) continue;
     // Belt at the ring -> segmenter boundary: a sample with non-finite
     // components never reaches segmentation or framing (imu_capture
@@ -277,8 +277,8 @@ void loop() {
     Serial.print(sessionId);
     Serial.print(" active=");
     Serial.print(sessionActive ? 1 : 0);
-    Serial.print(" drained=");
-    Serial.print(drained);
+    Serial.print(" rate=");
+    Serial.print(rateAccum);  // samples drained since last heartbeat
     Serial.print(" ring=");
     Serial.print(imuCapture.available());
     Serial.print(" dropped=");
@@ -305,6 +305,7 @@ void loop() {
     Serial.print(bleService.txStalls());
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
+    rateAccum = 0;
     bleService.setFifoOverflows(imuCapture.fifoOverflows());  // identity
     bleService.setDiscardedChunks(discardedChunks);           // identity
     bleService.setTxStalls(bleService.txStalls());            // identity

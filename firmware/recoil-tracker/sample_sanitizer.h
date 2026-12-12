@@ -46,13 +46,36 @@ bool sanitizeSample(float accelMps2[3], float gyroRadS[3],
 
 // Monotonic timestamp grid for sample stamps (pure, host-testable).
 // stamp() never returns a value below the previous one — the guarantee
-// segmentation's unsigned gap check relies on — and counts forward jumps
-// beyond maxGapMs (real sample losses) into *gapCount.
+// segmentation's unsigned gap check relies on.
 struct StampGrid {
   uint32_t lastMs = 0;
   bool have = false;
 
-  uint32_t stamp(uint32_t rawMs, uint32_t maxGapMs, uint32_t* gapCount);
+  uint32_t stamp(uint32_t rawMs);
+};
+
+// Discrete capture data-loss detection (pure, host-testable). Counts
+// samples that were PRODUCED but never DELIVERED: the observed timeline
+// is compared against the 1600 Hz production timeline, and when the
+// deficit reaches thresholdSamples one loss event is declared and the
+// baseline resynchronizes.
+//
+// The threshold must exceed any RECOVERABLE backlog: the BMI270 FIFO
+// holds at most ~170 sample pairs (~106 ms at 1600 Hz), and queued
+// backlog is delivered shortly after a drain stall — firmware uses 200
+// samples (125 ms), so drain jitter and buffered backlog NEVER count;
+// only samples overwritten before delivery (real FIFO overrun) do.
+// Events are discrete and sparse: at rest the counter reads 0 forever.
+struct LossDetector {
+  bool anchored = false;
+  uint32_t anchorMs = 0;
+  uint32_t received = 0;
+  uint32_t events = 0;
+
+  // Observe one delivered sample stamped monotonicMs (StampGrid output).
+  // Returns true when this sample declares a loss event.
+  bool observe(uint32_t monotonicMs, uint32_t thresholdSamples);
+  void reset();  // session start (a boot starts a session)
 };
 
 }  // namespace capture

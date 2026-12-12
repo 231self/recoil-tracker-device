@@ -42,9 +42,11 @@ UTF-8 JSON:
 - `algorithmVersion` — the detection-config/algorithm version the firmware
   currently stamps on segments (same provenance field as
   `SegmentRecord.algorithmVersion`).
-- `fifoOverflows` — running count of detected IMU capture gaps (FIFO
-  overrun / loop stall inferred from sample-timestamp gaps) for diagnostics;
-  monotonic for the boot.
+- `fifoOverflows` — running count of discrete capture data-loss events:
+  each event means at least 200 samples (125 ms at 1600 Hz) were produced
+  but never delivered (FIFO overrun); drain jitter and buffered backlog do
+  not count. Zeroed at session start (including boot), monotonic within a
+  session.
 - `discardedChunks` — running count of chunks the firmware refused to send
   because serialization failed (e.g. a non-finite sample value); such a
   chunk is discarded whole and never transmitted; monotonic for the boot.

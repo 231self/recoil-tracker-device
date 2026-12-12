@@ -90,8 +90,13 @@ available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
 self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
-5-second heartbeat (ring fill, drops, saturation, segments, chunk state,
-fifoOverflows).
+5-second heartbeat. Throughput is visible directly: `rate=` is the number
+of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
+capture rate** (a flat `rate` far below that means the drain path is
+starving; the old `drained` field was a per-loop-pass count and could not
+prove throughput). The heartbeat also prints ring fill, drops, saturation,
+segments, chunk/tx state, `fifoOverflows`, `nonFinite`, and
+`discardedChunks`.
 
 ## Capture
 
@@ -122,10 +127,17 @@ fifoOverflows).
   `fifoOverflows`.
 - **Saturation:** samples within ~2.5 % of a range limit set per-axis
   `satFlags` bits.
-- **Gaps:** forward timestamp jumps > 4 ms (FIFO overrun or loop stall —
-  samples lost before the ring) are counted per boot and exposed as
-  `fifoOverflows` in the identity characteristic. Ring-buffer overflow drops
-  are separately counted in the heartbeat's `dropped`.
+- **`fifoOverflows` — exact semantics:** a count of **discrete capture
+  data-loss events**, not of gaps or loop iterations. Each event means at
+  least **200 samples (125 ms at 1600 Hz) were produced but never
+  delivered** by the FIFO (real overrun). The threshold exceeds any
+  recoverable backlog (the BMI270 FIFO holds ~170 sample pairs / ~106 ms),
+  so drain jitter and queued-but-eventually-delivered samples **never
+  count**; the counter is **zeroed at every session start** (a boot starts
+  session 0) and at rest it reads 0 indefinitely — any nonzero value is a
+  real loss episode. Implemented by the host-tested `capture::LossDetector`
+  (`sample_sanitizer.*`). Ring-buffer overflow drops are separately counted
+  in the heartbeat's `dropped`.
 
 ## Contract framing & the golden cross-check
 
