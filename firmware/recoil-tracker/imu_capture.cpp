@@ -241,36 +241,72 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
   // rest of the boot — no worse than the pre-fast-path behaviour.
   if (!drainChecked_) {
     drainChecked_ = true;
-    uint32_t waitStart = millis();
-    uint32_t batchUs = 0;
-    int batch = 0;
-    while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs) {
-      if (imu.watermarkLevel()) {
-        uint32_t t0 = micros();
-        batch = imu.loadWatermarkBatch();
-        batchUs = micros() - t0;
-        if (batch > 0) break;
+    int tries = 0;
+    bool measured = false;
+    uint32_t finalUs = 0;
+    // Measure one fast batch load and deliver it. A load that misses the
+    // keep-up budget (kBatchBudgetUs) means the bus is still at its
+    // 100 kHz default — 192+2 byte-times is ≈19 ms on the wire there vs
+    // ≈5.5 ms at 400 kHz — so rebuild the Wire1 bus object and re-apply
+    // the clock, then measure again (one repair attempt). Every
+    // measured batch is delivered: the probes never lose data.
+    for (;;) {
+      uint32_t waitStart = millis();
+      int batch = 0;
+      uint32_t batchUs = 0;
+      while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs) {
+        if (imu.watermarkLevel()) {
+          uint32_t t0 = micros();
+          batch = imu.loadWatermarkBatch();
+          batchUs = micros() - t0;
+          if (batch > 0) break;
+        }
+        delay(1);
       }
-      delay(1);
+      if (batch > 0) {
+        measured = true;
+        finalUs = batchUs;
+        fastLoads_++;
+        lastBatchUs_ = batchUs;
+        // Deliver the measured batch — probe data is never lost.
+        pendingInBatch_ = batch;
+        poppedInBatch_ = 0;
+        batchPairs_ = batch;
+        batchDrainMs_ = millis();
+        popPendingBatch();
+        if (batchUs <= kBatchBudgetUs) break;
+      }
+      if (tries >= 1) break;
+      tries++;
+      // Repair: rebuild the bus object (the library's begin() creates the
+      // mbed I2C at its 100 kHz default) and re-apply the clock as the
+      // last bus operation before re-measuring.
+      Wire1.end();
+      Wire1.begin();
+      Wire1.setClock(kI2CClockHz);
     }
-    pinGateOk_ = batch > 0;
+    pinGateOk_ = measured;
     if (!pinGateOk_ && imu.dev() != nullptr) {
       // Pin gate unusable: restore the stock watermark so the library
       // available() fallback keeps its full visibility.
       bmi2_set_fifo_wm(uint16_t(kFifoBatchSize * (6 + 6)), imu.dev());
     }
-    if (batch > 0) {
-      // Deliver the measured batch — no data loss at session start.
-      pendingInBatch_ = batch;
-      poppedInBatch_ = 0;
-      batchPairs_ = batch;
-      batchDrainMs_ = millis();
-      popPendingBatch();
-    }
-    bool ok = pinGateOk_ && batchUs <= kBatchBudgetUs;
+    bool ok = measured && finalUs <= kBatchBudgetUs;
+    // Definitive bus-clock evidence: read back both TWI instances'
+    // FREQUENCY register (nRF52840: TWI0 @0x40003000, TWI1 @0x40004000,
+    // FREQUENCY @+0x524 — nrf52840.h). 0x01980000 = K100 (100 kHz),
+    // 0x06680000 = K400 (400 kHz, actual 410.256 — nrf52840_bitfields.h).
+    uint32_t twi0Freq = *(const volatile uint32_t*)0x40003524UL;
+    uint32_t twi1Freq = *(const volatile uint32_t*)0x40004524UL;
     Serial.print(ok ? "SELF_CHECK_OK drain-batch-us="
                     : "SELF_CHECK_FAIL drain-batch-us=");
-    Serial.println(batchUs);
+    Serial.print(finalUs);
+    Serial.print(" tries=");
+    Serial.print(tries);
+    Serial.print(" twi=");
+    Serial.print(twi0Freq, HEX);
+    Serial.print("/");
+    Serial.println(twi1Freq, HEX);
   }
   return true;
 }
@@ -303,15 +339,30 @@ void ImuCapture::poll() {
       if (pinGateOk_ && imu.watermarkLevel()) {
         // INT1 high => the non-latched FWM level guarantees
         // kDrainBatchPairs pairs are in the FIFO: one register read.
+        uint32_t t0 = micros();
         batch = imu.loadWatermarkBatch();
-        if (batch <= 0) {
+        if (batch > 0) {
+          fastLoads_++;
+          lastBatchUs_ = micros() - t0;  // successful-load duration only
+        } else {
+          failLoads_++;
           // Fast read failed (I2C/parse): fall back to the library gate
           // so a pin-high batch can never strand in the FIFO.
+          t0 = micros();
           batch = imu.accelerationAvailable();
+          if (batch > 0) {
+            fbLoads_++;
+            lastBatchUs_ = micros() - t0;
+          }
         }
         // INT1 low => FIFO below the watermark: nothing to load.
       } else if (!pinGateOk_) {
+        uint32_t t0 = micros();
         batch = imu.accelerationAvailable();
+        if (batch > 0) {
+          fbLoads_++;
+          lastBatchUs_ = micros() - t0;
+        }
       }
       if (batch <= 0) break;  // FIFO caught up: done for this pass
       pendingInBatch_ = batch;

@@ -74,6 +74,27 @@ class ImuCapture {
   uint32_t nonFiniteDropped() const { return nonFiniteDropped_; }
   bool hardwareOk() const { return hardwareOk_; }
 
+  // Drain-path observability (heartbeated by recoil-tracker.ino; counters
+  // are boot-lifetime monotonic and the sketch prints per-heartbeat
+  // deltas):
+  //   fastBatchLoads  — watermark fast path loaded a batch (pin high,
+  //                     one register read)
+  //   fallbackLoads   — library available() loaded a batch (pin low, pin
+  //                     gate unverified, or fast read failed)
+  //   failedFastLoads — pin was high but the fast read failed (then fell
+  //                     back, so a fast-fail also shows in fallbackLoads)
+  //   lastBatchLoadUs — µs spent in the most recent batch load (either
+  //                     path). BUS-CLOCK PROBE: ~5500 = 400 kHz bus,
+  //                     ~19000 = 100 kHz bus (192+2 byte-times on the
+  //                     wire) — a load over kBatchBudgetUs (10000) can
+  //                     never keep up with 1600 Hz.
+  uint32_t fastBatchLoads() const { return fastLoads_; }
+  uint32_t fallbackLoads() const { return fbLoads_; }
+  uint32_t failedFastLoads() const { return failLoads_; }
+  uint32_t lastBatchLoadUs() const { return lastBatchUs_; }
+  // INT1 level gate verified by the boot self-check (fast path eligible).
+  bool pinGateOk() const { return pinGateOk_; }
+
  private:
   void push(const float accelG[3], const float gyroDps[3], uint32_t nowMs);
   // Pops every pending batch pair (fast or library path) into push().
@@ -105,6 +126,11 @@ class ImuCapture {
   // Boot-lifetime drain-path self-check state (see imu_capture.cpp).
   bool drainChecked_ = false;
   bool pinGateOk_ = false;  // INT1 level gate verified at boot
+  // Drain-path observability counters (see accessors above).
+  uint32_t fastLoads_ = 0;
+  uint32_t fbLoads_ = 0;
+  uint32_t failLoads_ = 0;
+  uint32_t lastBatchUs_ = 0;
 };
 
 #endif  // RECOIL_TRACKER_IMU_CAPTURE_H

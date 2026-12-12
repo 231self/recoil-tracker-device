@@ -195,6 +195,8 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t loopPasses = 0;  // heartbeat pass-cadence counter
+  loopPasses++;
   bleService.poll();
 
   ble::ControlCommand cmd;
@@ -312,6 +314,30 @@ void loop() {
     Serial.print(bleService.txAttempts());
     Serial.print(" txStalls=");
     Serial.print(bleService.txStalls());
+    // Drain-path observability (round 3): which path loaded batches since
+    // the last heartbeat, how long the last load took (bus-clock probe:
+    // ~5500 = 400 kHz, ~19000 = 100 kHz), loop cadence (pass period =
+    // 5000/pass ms), and the boot pin-gate state.
+    static uint32_t prevFastLoads = 0;
+    static uint32_t prevFbLoads = 0;
+    static uint32_t prevFailLoads = 0;
+    static uint32_t prevLoopPasses = 0;
+    Serial.print(" drain=");
+    Serial.print(imuCapture.fastBatchLoads() - prevFastLoads);
+    Serial.print("/");
+    Serial.print(imuCapture.fallbackLoads() - prevFbLoads);
+    Serial.print("/");
+    Serial.print(imuCapture.failedFastLoads() - prevFailLoads);
+    Serial.print(" batchUs=");
+    Serial.print(imuCapture.lastBatchLoadUs());
+    Serial.print(" pass=");
+    Serial.print(loopPasses - prevLoopPasses);
+    Serial.print(" pin=");
+    Serial.print(imuCapture.pinGateOk() ? "ok" : "fail");
+    prevFastLoads = imuCapture.fastBatchLoads();
+    prevFbLoads = imuCapture.fallbackLoads();
+    prevFailLoads = imuCapture.failedFastLoads();
+    prevLoopPasses = loopPasses;
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
     rateAccum = 0;
