@@ -104,7 +104,10 @@ prove throughput). Sender health is equally direct: `tx=<state>/<fragments
 sent>/<bytes sent>` (state = `idle|queued|blocked|waiting-cccd|sending|
 sent|err` — `blocked` means no central, `waiting-cccd` means subscribed
 notify is missing) plus `txAttempts` and `txStalls`. The heartbeat also
-prints ring fill, drops, saturation, segments, chunk state,
+prints ring fill, drops, saturation, segments, the last segment's onset
+trigger as `trigger=<axis|yaw|pitch|none>` (`axis` = any accelerometer-axis
+onset — rearward/lateral/vertical; `yaw`/`pitch` = rate onsets; `none` = no
+segment yet this session), chunk state,
 `fifoOverflows`, `nonFinite`, and `discardedChunks`.
 
 ## Capture
@@ -148,6 +151,50 @@ prints ring fill, drops, saturation, segments, chunk state,
   (`sample_sanitizer.*`). Ring-buffer overflow drops are separately counted
   in the heartbeat's `dropped`.
 
+## Segmentation triggers (OpenSpec task 2.2 remainder)
+
+`segmentation.*` opens an event when one of five onset triggers holds its
+threshold for `minOnsetSamples` (4 samples ≈ 2.5 ms @ 1600 Hz) and closes it
+when the signal of **the trigger that opened the event** drops below its
+release threshold, into the `postContextSamples` window (96 samples = 60 ms
+@ 1600 Hz). One shared state machine — every trigger follows the same
+open/close rules as the original rearward path, including the timestamp-gap
+abort (> 4 ms) and the 256-sample window cap. Axes are the housing-spec
+bore frame (**+X toward the muzzle, Y lateral, Z up**), indices in
+`SegmenterConfig`:
+
+| Trigger | Axis | Onset threshold (SI) | Sign convention |
+|---|---|---|---|
+| rearward | accel X | ≥ 29.4 m/s² (3 g) | symmetric (`fabsf`), historical `>=` |
+| lateral | accel Y | > 39.2 m/s² (4 g) | symmetric — spec writes “+/-4 g” |
+| vertical | accel Z | < −29.4 m/s² (−3 g) | **sign-strict** — spec writes “< -3 g”; Z is up, so only a *downward* impulse opens it (a +Z spike must not) |
+| yaw | gyro Z | > 10.472 rad/s (600 °/s) | symmetric — spec writes “+/-” |
+| pitch | gyro Y | > 7.854 rad/s (450 °/s) | symmetric — spec writes “+/-” |
+
+Release thresholds: the accel triggers fall back below
+`exitAccelThresholdMps2` (9.81 m/s² = 1 g), the rate triggers below
+`exitGyroThresholdRadS` (1.75 rad/s ≈ 100 °/s — tunable, sits between the
+rest noise floor and the onset threshold).
+
+- **Labels are unchanged**: `recoil` only when the *rearward-axis* accel
+  peak reaches 3 g **and** the flip gyro signature (3.5 rad/s) is present;
+  everything else is `unknown`. The onset trigger never changes the label —
+  a lateral/yaw/pitch onset with a flip-sized gyro peak but no rearward
+  accel stays `unknown`. Direction attribution remains app-side: no field
+  was added to the contract.
+- **Axis indices are provisional** until the task 2.5 calibration (samples
+  are still board-frame). The rearward-axis default moved `1 → 0`
+  (bore-frame X): the old placeholder collided with the spec's Y = lateral
+  axis and would have made the lateral trigger unreachable.
+- **Lateral 4 g vs the ±4 g range**: the accelerometer is configured to
+  ±4 g, so `|aY| > 39.2 m/s²` is only crossed by saturated (clamped,
+  39.2266 m/s²) readings — the threshold sits just under the clamp on
+  purpose. Bench tuning may lower it.
+- **Host-tested, not hardware-verified**: `firmware/host-tests/`
+  `segmentation_test.cpp` covers crossing-open / below-does-not / sign /
+  close timing / labels for every trigger. No board or live-fire run has
+  exercised these thresholds yet.
+
 ## Contract framing & the golden cross-check
 
 `contract_framing.*` hand-serializes `SegmentRecord`/`SyncChunk` in the
@@ -184,6 +231,7 @@ The firmware also runs the empty-list hash self-check at boot
 | `arduino-cli compile` (this sketch) | CI `build-firmware`, run locally | codegen/link for the real target |
 | `arduino-cli compile nano-serial-check` | CI `build-firmware`, `renode-check` | unchanged baseline sketch |
 | `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash, non-finite discard, sanitize/clamp, stamp monotonicity (host) |
+| `build/segmentation_test` | CI `build-firmware`, run locally | the five onset triggers (rearward/lateral/vertical/yaw/pitch): crossing opens, below does not, sign conventions, close timing, unchanged recoil/unknown label rule (host) |
 | Renode bench check | CI `renode-check` | **`nano-serial-check` only** — emulated UART/LED boot smoke |
 | `protocol/validate.sh` | run locally (python3 + shasum) | golden hashes recompute byte-exactly |
 
@@ -195,10 +243,14 @@ once a board is available.
 
 ## Known limitations (skeleton — OpenSpec tasks 2.2–2.5 pending)
 
-- Segmentation is an **onset-detection stub**: 3 g rearward threshold +
-  3.5 rad/s flip signature → `recoil`, otherwise `unknown`. Thresholds,
-  directional priors, and the non-recoil classes (tremor, trigger-press,
-  rack, mag-change, holster, bump) are task 2.2 tuning.
+- Segmentation is **partially tuned (task 2.2 remainder)**: the rearward
+  trigger (3 g + 3.5 rad/s flip signature → `recoil`, else `unknown`) plus
+  the multi-axis triggers above (lateral 4 g, vertical −3 g sign-strict,
+  yaw 600 °/s, pitch 450 °/s) are implemented and host-tested, with
+  compile-only verification — **no bench tuning or hardware run has
+  validated the thresholds**. Still open: the non-recoil classes (tremor,
+  trigger-press, rack, mag-change, holster, bump), directional priors from
+  handling geometry, and per-platform/ammo tuning.
 - One unacked chunk at a time: a segment completed while a chunk is in
   flight is **dropped and counted** (`segDropped` in the heartbeat) but
   **still counted in the record-summary claim**, so a finalize mismatch
