@@ -334,6 +334,10 @@ void loop() {
     Serial.print(loopPasses - prevLoopPasses);
     Serial.print(" pin=");
     Serial.print(imuCapture.pinGateOk() ? "ok" : "fail");
+    static uint32_t prevWatermarkIrqs = 0;
+    Serial.print(" wmfire=");
+    Serial.print(imuCapture.watermarkIrqCount() - prevWatermarkIrqs);
+    prevWatermarkIrqs = imuCapture.watermarkIrqCount();
     prevFastLoads = imuCapture.fastBatchLoads();
     prevFbLoads = imuCapture.fallbackLoads();
     prevFailLoads = imuCapture.failedFastLoads();

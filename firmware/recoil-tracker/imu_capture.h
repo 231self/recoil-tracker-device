@@ -94,6 +94,11 @@ class ImuCapture {
   uint32_t lastBatchLoadUs() const { return lastBatchUs_; }
   // INT1 level gate verified by the boot self-check (fast path eligible).
   bool pinGateOk() const { return pinGateOk_; }
+  // Watermark interrupt ASSERTIONS since boot (rising edges seen by the
+  // library's IRQ handler) — heartbeat proof that the FWM→INT1 mapping,
+  // the pin, and GPIOTE are all live on hardware. The sketch prints a
+  // per-heartbeat delta.
+  uint32_t watermarkIrqCount() const;
 
  private:
   void push(const float accelG[3], const float gyroDps[3], uint32_t nowMs);

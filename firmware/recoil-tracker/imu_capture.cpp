@@ -25,6 +25,12 @@ constexpr float kGyroSatRadS = 33.161356f;   // 1900 dps
 // Limits enforced by sanitizeSample before any sample reaches the ring.
 const capture::SanitizeLimits kSanitizeLimits;
 
+// FIFO read size for one drain batch: a MULTIPLE OF 12 (one accel+gyro
+// tick) so successive reads stay tick-aligned — reading any other size
+// would start the next read mid-tick and corrupt every following batch.
+constexpr uint16_t kFifoReadBytes =
+    uint16_t(ImuCapture::kDrainBatchPairs) * 12u;
+
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
 // reuses its pin/config setup with the 1600 Hz paired ODR required by
 // OpenSpec task 2.1 (bore-frame capture at 1.6 kHz).
@@ -55,30 +61,61 @@ class TrackerImu : public BoschSensorClass {
   }
 
   // Loads one drain batch with a SINGLE FIFO register read (2 I2C
-  // transactions: register address + kDrainBatchPairs*12 data bytes).
+  // transactions: register address + kFifoReadBytes data bytes).
   // Caller must have verified watermarkLevel() — the non-latched INT1
   // level guarantees a full batch is present, so no fifo-length read is
-  // needed. Returns the pair count (>0) or 0 on I2C/parse failure.
+  // needed. Returns the pair count (>0); on failure returns 0 and
+  // lastLoadWhy_ says which step failed (1 = no bmi2_dev, 2 = FIFO read
+  // failed, 3 = extractor found no frames).
   int loadWatermarkBatch() {
     fastFrame_.data = fastData_;
-    fastFrame_.length = sizeof fastData_;
-    if (dev_ == nullptr ||
-        bmi2_read_fifo_data(&fastFrame_, dev_) != BMI2_OK) {
+    // Phase 1 — the I2C read. The read size is fixed BEFORE the read
+    // (bmi2_read_fifo_data reads exactly fastFrame_.length bytes).
+    fastFrame_.length = kFifoReadBytes;
+    if (dev_ == nullptr) {
+      loadWhy_ = 1;
       return 0;
     }
+    if (bmi2_read_fifo_data(&fastFrame_, dev_) != BMI2_OK) {
+      loadWhy_ = 2;
+      return 0;
+    }
+    // Phase 2 — extract. THE ROUND-4 ROOT-CAUSE FIX:
+    // bmi2_extract_accel ends with BMI2_W_FIFO_EMPTY (=1, a benign
+    // WARNING, not an error) on every normal read — the driver's
+    // headerless boundary "(last_idx + 6) < fifo->length" rejects a
+    // frame that ends exactly at the declared length, which happens for
+    // EVERY 192-byte read. The library ignores extract status; our old
+    // "!= BMI2_OK" check rejected the warning, so every fast load
+    // failed and the boot gate reported pin=fail (fast path dead,
+    // round-4 bench: drain=0/928/0).
+    // Declaring one frame-tail MORE than was read lets the final pair
+    // through: those extra bytes are never fetched from the FIFO (the
+    // read above stays kFifoReadBytes, keeping tick alignment) and the
+    // extractor never unpacks past the requested pair count. The tail
+    // bytes are inside fastData_ (+6), so the extractor's boundary
+    // reads can never go out of bounds.
+    fastFrame_.length = kFifoReadBytes + 6;
     uint16_t n = ImuCapture::kDrainBatchPairs;
-    if (bmi2_extract_accel(fastAccel_, &n, &fastFrame_, dev_) != BMI2_OK ||
-        n == 0) {
-      return 0;
-    }
+    bmi2_extract_accel(fastAccel_, &n, &fastFrame_, dev_);
     uint16_t ng = n;
-    if (bmi2_extract_gyro(fastGyro_, &ng, &fastFrame_, dev_) != BMI2_OK ||
-        ng != n) {
+    bmi2_extract_gyro(fastGyro_, &ng, &fastFrame_, dev_);
+    // Pair accel/gyro by index exactly like the library does; a rare
+    // headerless dummy-frame skew (the two counts differing) must not
+    // reject the batch — take the common count instead (the old
+    // "ng != n" check rejected it).
+    if (ng < n) n = ng;
+    if (n == 0) {
+      loadWhy_ = 3;
       return 0;
     }
+    loadWhy_ = 0;
     fastRemaining_ = n;
     return int(n);
   }
+
+  // Failure step of the last loadWatermarkBatch() (0 = success).
+  int lastLoadWhy() const { return loadWhy_; }
 
   bool hasFastBatch() const { return fastRemaining_ != 0; }
 
@@ -110,7 +147,9 @@ class TrackerImu : public BoschSensorClass {
     int8_t rslt;
     uint8_t sens_list[2] = {BMI2_ACCEL, BMI2_GYRO};
 
-    struct bmi2_int_pin_config int_pin_cfg;
+    struct bmi2_int_pin_config int_pin_cfg{};  // zero-init: only pin_cfg[0]
+    // (INT1) is configured; pin_cfg[1] (INT2) must not carry stack
+    // garbage into the sensor's INT2_CTRL write.
     int_pin_cfg.pin_type = BMI2_INT1;
     int_pin_cfg.int_latch = BMI2_INT_NON_LATCH;
     int_pin_cfg.pin_cfg[0].lvl = BMI2_INT_ACTIVE_HIGH;
@@ -150,20 +189,29 @@ class TrackerImu : public BoschSensorClass {
   gpio_t int1Gpio_{};
   bool int1GpioReady_ = false;
   // Fast-batch buffers (single capture instance, loop context only).
+  // fastData_ holds one FIFO read plus a 6-byte tail for the extractor
+  // boundary (see loadWatermarkBatch phase 2).
   bmi2_fifo_frame fastFrame_{};
-  uint8_t fastData_[ImuCapture::kDrainBatchPairs * (6 + 6)];
+  uint8_t fastData_[kFifoReadBytes + 6]{};
   bmi2_sens_axes_data fastAccel_[ImuCapture::kDrainBatchPairs];
   bmi2_sens_axes_data fastGyro_[ImuCapture::kDrainBatchPairs];
   uint16_t fastRemaining_ = 0;
+  uint8_t loadWhy_ = 0;  // last loadWatermarkBatch failure step
 };
 
 TrackerImu imu;
 
 // Watermark interrupt callback: runs on the library's event thread and only
 // flips this flag; FIFO draining and ring pushes stay in loop() context.
+// watermarkIrqs counts ASSERTIONS since boot — heartbeat proof that the
+// FWM mapping + INT1 pin + GPIOTE are all live on hardware.
 volatile bool watermarkFired = false;
+volatile uint32_t watermarkIrqs = 0;
 
-void onWatermarkInterrupt() { watermarkFired = true; }
+void onWatermarkInterrupt() {
+  watermarkFired = true;
+  watermarkIrqs++;
+}
 
 // A loss event = at least this many samples produced but never delivered
 // (125 ms at 1600 Hz). Larger than any recoverable FIFO backlog
@@ -243,6 +291,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     drainChecked_ = true;
     int tries = 0;
     bool measured = false;
+    bool pinSeen = false;  // did INT1 ever read high during the waits?
     uint32_t finalUs = 0;
     // Measure one fast batch load and deliver it. A load that misses the
     // keep-up budget (kBatchBudgetUs) means the bus is still at its
@@ -256,6 +305,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
       uint32_t batchUs = 0;
       while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs) {
         if (imu.watermarkLevel()) {
+          pinSeen = true;
           uint32_t t0 = micros();
           batch = imu.loadWatermarkBatch();
           batchUs = micros() - t0;
@@ -286,6 +336,25 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
       Wire1.setClock(kI2CClockHz);
     }
     pinGateOk_ = measured;
+    // Register read-backs, taken BEFORE any watermark restore: prove the
+    // fast-path configuration actually landed in the sensor instead of
+    // guessing (round-4 evidence):
+    //   wmreg  = FIFO watermark (BMI2_FIFO_WTM_0_ADDR, LE 16-bit) — must
+    //            be the drain batch 192 = 0x00C0
+    //   mapreg = INT_MAP_DATA — must have the FWM bit for INT1
+    //            (BMI2_FWM_INT = 0x02; the stock DRDY bit 0x01 is
+    //            deliberately unmapped so INT1 is a pure watermark level)
+    //   ioreg  = INT1_IO_CTRL — LEVEL(bit1)=1 active-high,
+    //            OPEN_DRAIN(bit2)=0 push-pull, OUTPUT_EN(bit3)=1,
+    //            INPUT_EN(bit4)=0  ->  expected 0x0A
+    uint8_t wmBuf[2] = {0, 0};
+    uint8_t mapReg = 0;
+    uint8_t ioCtrl = 0;
+    if (imu.dev() != nullptr) {
+      bmi2_get_regs(BMI2_FIFO_WTM_0_ADDR, wmBuf, 2, imu.dev());
+      bmi2_get_regs(BMI2_INT_MAP_DATA_ADDR, &mapReg, 1, imu.dev());
+      bmi2_get_regs(BMI2_INT1_IO_CTRL_ADDR, &ioCtrl, 1, imu.dev());
+    }
     if (!pinGateOk_ && imu.dev() != nullptr) {
       // Pin gate unusable: restore the stock watermark so the library
       // available() fallback keeps its full visibility.
@@ -303,6 +372,21 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     Serial.print(finalUs);
     Serial.print(" tries=");
     Serial.print(tries);
+    // pin-seen/pin-level/failure-step: pinseen=1+why=0 = gate proved;
+    // pinseen=0 = INT1 never rose (mapping/pin/gpio side); pinseen=1 with
+    // why=1..3 = pin rose but the load failed at that step.
+    Serial.print(" pinseen=");
+    Serial.print(pinSeen ? 1 : 0);
+    Serial.print(" pinlvl=");
+    Serial.print(imu.watermarkLevel() ? 1 : 0);
+    Serial.print(" why=");
+    Serial.print(measured ? 0 : (pinSeen ? imu.lastLoadWhy() : 1));
+    Serial.print(" wmreg=");
+    Serial.print((uint32_t(wmBuf[1]) << 8) | wmBuf[0], HEX);
+    Serial.print(" mapreg=");
+    Serial.print(mapReg, HEX);
+    Serial.print(" ioreg=");
+    Serial.print(ioCtrl, HEX);
     Serial.print(" twi=");
     Serial.print(twi0Freq, HEX);
     Serial.print("/");
@@ -464,3 +548,5 @@ bool ImuCapture::pop(Sample& out) {
 size_t ImuCapture::available() const {
   return size_t(head_ - tail_);
 }
+
+uint32_t ImuCapture::watermarkIrqCount() const { return watermarkIrqs; }
