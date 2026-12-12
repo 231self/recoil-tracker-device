@@ -96,8 +96,10 @@ available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
 self-check (`SELF_CHECK_OK empty-list 4f53cda1…` and
-`SELF_CHECK_OK drain-batch-us=… tries=… twi=…` — the drain-path
-batch-load timing, clock-repair attempts, and TWI FREQUENCY register
+`SELF_CHECK_OK drain-batch-us=… tries=… pinseen=… pinlvl=… why=…
+wmreg=… mapreg=… ioreg=… twi=…` — the drain-path batch-load timing,
+clock-repair attempts, INT1 pin-gate evidence, fast-path register
+read-backs, and TWI FREQUENCY register
 readback), session events, and a
 5-second heartbeat. Throughput is visible directly: `rate=` is the number
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
@@ -113,10 +115,15 @@ onset — rearward/lateral/vertical; `yaw`/`pitch` = rate onsets; `none` = no
 segment yet this session), chunk state,
 `fifoOverflows`, `nonFinite`, `discardedChunks`, and the drain-path
 probes `drain=<fast>/<fb>/<fail>` (which path loaded batches since the
-last heartbeat), `batchUs=<µs>` (last successful batch load — bus-clock
-probe: ~5500 = 400 kHz, ~19000 = 100 kHz), `pass=<n>` (loop passes
-since the last heartbeat → avg pass period = 5000/pass ms), and
-`pin=<ok|fail>` (the boot INT1 level-gate state).
+last heartbeat), `batchUs=<µs>` (last successful batch load — read-shape
+legend: **≈5000–5600 = fast 192 B load @400 kHz; ≈4400 = fallback full
+`available()` @400 kHz (96 B + FIFO_CONFIG read + 4×450 µs APS delays);
+≲700 = int_status-only buffered read; >10000 = 100 kHz-class wire
+time**), `pass=<n>` (loop passes since the last heartbeat → avg pass
+period = 5000/pass ms), `pin=<ok|fail>` (the boot INT1 level-gate
+state), and `wmfire=<n>` (watermark interrupt assertions since the last
+heartbeat ≈100/s in steady state — proves FWM→INT1 + pin + GPIOTE
+live).
 
 ## Capture
 
@@ -127,7 +134,7 @@ since the last heartbeat → avg pass period = 5000/pass ms), and
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, three rounds):**
+- **Drain (bulk path — gap report P0-3 fix, four rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -164,26 +171,61 @@ since the last heartbeat → avg pass period = 5000/pass ms), and
      400000 → K400 = `0x06680000`, matching `nrf52840_bitfields.h`
      "400 kbps (actual 410.256 kbps)", stored with a reconfigure flag
      that every `i2c_read`/`i2c_write` forces → `nrfx_twi_init` applies
-     it), so the failure is dynamic — pinned by probes instead of
-     guesses this round:
+     it). Round 4 then found the actual failure — it was **our own
+     extractor check, not the bus** (see round 4).
      - **Boot line:** `SELF_CHECK_* drain-batch-us=<t> tries=<n>
-       twi=<twi0>/<twi1>` — the self-check now **repairs** a slow bus
-       (rebuilds Wire1 with `end()+begin()+setClock`, one attempt; every
-       measured batch is delivered, probes lose no data) and prints the
-       **FREQUENCY register readback**: `0x1980000` = 100 kHz,
-       `0x6680000` = 400 kHz (TWI0 @0x40003000, TWI1 @0x40004000,
-       FREQUENCY @+0x524 — `nrf52840.h`).
+       pinseen=<0|1> pinlvl=<0|1> why=<n> wmreg=<hex> mapreg=<hex>
+       ioreg=<hex> twi=<twi0>/<twi1>` — the self-check **repairs** a
+       slow bus (rebuilds Wire1 with `end()+begin()+setClock`, one
+       attempt; every measured batch is delivered) and prints
+       **register read-backs** taken before any watermark restore:
+       `wmreg` = FIFO watermark (`0x00C0` = 192), `mapreg` = INT_MAP_DATA
+       (FWM bit `0x02` for INT1; the stock DRDY bit `0x01` is
+       deliberately unmapped), `ioreg` = INT1_IO_CTRL (`0x0A` =
+       active-high + push-pull + output-enable), plus the nRF TWI
+       FREQUENCY readback: `0x1980000` = 100 kHz, `0x06680000` = 400 kHz
+       (TWI0 @0x40003000, TWI1 @0x40004000, FREQUENCY @+0x524 —
+       `nrf52840.h`). `why`: 0=ok, 1=INT1 never high, 2=FIFO read
+       failed, 3=extractor found no frames.
      - **Heartbeat fields** (existing fields untouched): `drain=<fast>/
        <fb>/<fail>` = which path loaded batches since the last
-       heartbeat (fast path / library fallback / fast attempt that
-       failed), `batchUs=<µs>` of the last successful load — **bus-clock
-       probe: ~5500 = 400 kHz, ~19000 = 100 kHz** — `pass=<n>` loop
-       passes since the last heartbeat (avg pass period = 5000/pass ms;
-       ~230 ⇒ ~21.6 ms passes ⇒ the pass-latency branch), and
-       `pin=<ok|fail>` (boot gate state).
-  **Expected once the bus runs at 400 kHz: `batchUs` ≈ 5000–5500,
-  `rate=` ≈ 8000 per 5 s heartbeat and `fifoOverflows` ≈ 0 —
-  implemented and host/compile-verified, pending the bench round (not
+       heartbeat, `batchUs=<µs>` of the last successful load (read-shape
+       legend below), `pass=<n>` loop passes since the last heartbeat
+       (avg pass period = 5000/pass ms), `pin=<ok|fail>` (boot gate),
+       `wmfire=<n>` = watermark interrupt assertions since the last
+       heartbeat (hardware proof the FWM→INT1 mapping + pin + GPIOTE
+       are live; ≈100/s ≈ 500 per 5 s in steady state).
+  4. **Round 4 (pin=fail — the fast path was dead, and it was our
+     fault):** the bench read `drain=0/928/0 … pin=fail` — 100 %
+     fallback. Root cause: `loadWatermarkBatch()` rejected
+     `BMI2_W_FIFO_EMPTY` — that is **1, a benign warning, not an error**
+     — and `bmi2_extract_accel` returns it on *every* normal 192-byte
+     headerless read, because the driver's boundary
+     `(last_idx + 6) < fifo->length` rejects the frame that ends exactly
+     at the declared length (186+6 == 192). The library ignores extract
+     status entirely; our `!= BMI2_OK` check treated the normal
+     completion as failure, so the boot probe never measured a batch →
+     `pinGateOk_` stayed false forever. The bench arithmetic confirms
+     the fallback-only shape: 3712 pops / 928 loads = **exactly 4.0
+     pairs/load** = (7-pair full read — the same boundary drop — plus
+     1-pair buffered `return 1` reads), `batchUs=4428` µs = full
+     `available()` **at 400 kHz** (96 B + FIFO_CONFIG read + 4×450 µs
+     APS delays), `698` µs = the int_status-only buffered read — i.e.
+     **the bus was at 400 kHz all along**; round-3's "dynamic failure"
+     guess was wrong. Fix: ignore extract warnings (validate counts like
+     the library), declare `length = read + 6` after the I2C read so the
+     final pair passes the boundary (the read itself stays a multiple of
+     12 → tick alignment preserved; the 6-byte tail sits inside
+     `fastData_`), take `min(n, ng)` instead of rejecting `ng != n`,
+     zero-init `int_pin_cfg`, and add the `pinseen/pinlvl/why/wmreg/
+     mapreg/ioreg` + `wmfire` probes above.
+  **Expected after round 4 (steady state, no backlog): each cycle = the
+  time to PRODUCE one drain batch — detection latency is absorbed by the
+  FIFO accumulating during it, so the cycle is exactly 16 × 625 µs =
+  10 ms regardless of loop speed (as long as detect+load < 10 ms, i.e.
+  loop period ≲ 4.6 ms with the ~5.4 ms load) → `rate=` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0, `drain=<N>/0/0`, `pin=ok`, `wmfire` ≈ 500 per
+  5 s, `batchUs` ≈ 5000–5600, `pass` ≈ 2000+ — pending bench (not
   hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
