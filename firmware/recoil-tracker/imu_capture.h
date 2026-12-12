@@ -22,6 +22,11 @@ class ImuCapture {
   static constexpr size_t kRingCapacity = 512;
   static constexpr float kSampleRateHz = 1600.0f;
   static constexpr uint8_t kFifoBatchSize = 8;  // library watermark batch
+  // Bulk drain bound: at most one ring's worth of FIFO batches per poll()
+  // pass. The consumer pops the whole ring immediately after poll(), so a
+  // single pass can push exactly kRingCapacity samples without overrunning
+  // the ring; bigger backlogs drain over consecutive passes.
+  static constexpr int kMaxBatchesPerPass = kRingCapacity / kFifoBatchSize;
 
   // Saturation/clamp flag bits live in sample_sanitizer.h (capture::kSat*).
 
@@ -38,7 +43,10 @@ class ImuCapture {
   bool begin(uint32_t sessionStartMs);
 
   // Drains the FIFO into the ring buffer. Call from loop() when the
-  // watermark interrupt fired (or as a periodic fallback).
+  // watermark interrupt fired (or as a periodic fallback). Each call
+  // empties the FIFO completely (bulk path — repeated 8-sample watermark
+  // batches within one pass) instead of taking one batch per loop pass,
+  // so throughput follows the 1600 Hz ODR rather than loop-pass latency.
   void poll();
 
   bool pop(Sample& out);

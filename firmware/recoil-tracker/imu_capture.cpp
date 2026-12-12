@@ -4,6 +4,7 @@
 // host tests in firmware/host-tests/ can include it (same convention as
 // sample_sanitizer.h).
 #include <Arduino.h>
+#include <Wire.h>
 
 #include <Arduino_BMI270_BMM150.h>
 #include <math.h>
@@ -79,6 +80,15 @@ void onWatermarkInterrupt() { watermarkFired = true; }
 // backlog never count — only samples overwritten before delivery do.
 constexpr uint32_t kLossEventSamples = 200;
 
+// I2C clock for the FIFO drain. The library never raises it, and its
+// begin() (re)creates the mbed I2C object at the 100 kHz default, so the
+// clock is set explicitly AFTER imu.begin(). At 100 kHz one batch load
+// (int-status + fifo-length + 96-byte FIFO read) blocks ~10 ms for 5 ms
+// of sensor data — a hard ~800 samples/s ceiling against the 1600 Hz
+// paired ODR. The BMI270 is specified up to 400 kHz, where the same load
+// takes ~2.5 ms (verified on the bench round — not yet run).
+constexpr uint32_t kI2CClockHz = 400000;
+
 }  // namespace
 
 bool ImuCapture::begin(uint32_t sessionStartMs) {
@@ -99,6 +109,10 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
       hardwareOk_ = false;
       return false;
     }
+    // Must follow imu.begin(): the library's begin() calls Wire.begin(),
+    // which recreates the mbed I2C object and would reset any clock set
+    // before it.
+    Wire1.setClock(kI2CClockHz);
     imu.onInterrupt(onWatermarkInterrupt);
     imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
     hwStarted_ = true;
@@ -121,26 +135,35 @@ void ImuCapture::poll() {
   watermarkFired = false;
   lastPollMs_ = nowMs;
 
-  if (pendingInBatch_ == 0) {
-    // Loads a fresh FIFO batch (8 sample pairs) when the watermark flag is
-    // set; returns 0 otherwise. After this call the accel and gyro sample
-    // counters are equal, so popping pairs keeps them index-aligned.
-    int batch = imu.accelerationAvailable();
-    if (batch <= 0) return;
-    pendingInBatch_ = batch;
-    poppedInBatch_ = 0;
-    batchDrainMs_ = nowMs;
-  }
-
-  while (pendingInBatch_ > 0) {
-    float ax, ay, az, gx, gy, gz;
-    if (!imu.readAcceleration(ax, ay, az)) break;
-    if (!imu.readGyroscope(gx, gy, gz)) break;
-    float accelG[3] = {ax, ay, az};
-    float gyroDps[3] = {gx, gy, gz};
-    push(accelG, gyroDps, batchDrainMs_);
-    poppedInBatch_++;
-    pendingInBatch_--;
+  // Bulk drain: keep loading and popping watermark batches until the
+  // FIFO reports none (or the per-pass bound is hit). Taking ONE batch
+  // per pass made throughput follow loop-pass latency: the bench
+  // measured ~280 samples/s = one 8-sample batch per ~28.6 ms pass,
+  // while 1600 Hz paired needs a batch every 5 ms (5.7x short).
+  for (int batches = 0; batches < kMaxBatchesPerPass; batches++) {
+    if (pendingInBatch_ == 0) {
+      // Loads a fresh FIFO batch (up to 8 sample pairs) when data is
+      // available; returns 0 otherwise (FIFO caught up / below the
+      // watermark), which ends the drain for this pass. After this call
+      // the accel and gyro sample counters are equal, so popping pairs
+      // keeps them index-aligned.
+      int batch = imu.accelerationAvailable();
+      if (batch <= 0) break;
+      pendingInBatch_ = batch;
+      poppedInBatch_ = 0;
+      batchDrainMs_ = nowMs;
+    }
+    while (pendingInBatch_ > 0) {
+      float ax, ay, az, gx, gy, gz;
+      if (!imu.readAcceleration(ax, ay, az)) break;
+      if (!imu.readGyroscope(gx, gy, gz)) break;
+      float accelG[3] = {ax, ay, az};
+      float gyroDps[3] = {gx, gy, gz};
+      push(accelG, gyroDps, batchDrainMs_);
+      poppedInBatch_++;
+      pendingInBatch_--;
+    }
+    if (pendingInBatch_ > 0) break;  // mid-batch read failure: retry next pass
   }
 }
 
