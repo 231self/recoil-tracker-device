@@ -119,6 +119,28 @@ segment yet this session), chunk state,
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
+- **Drain (bulk path — gap report P0-3 fix):** `ImuCapture::poll()`
+  **empties the FIFO completely on every call** — repeated 8-sample
+  watermark batches within one pass until the library reports none,
+  bounded by `kMaxBatchesPerPass` (64 batches = one ring's worth) so a
+  single pass can never overrun the ring (the consumer pops the whole
+  ring right after `poll()`). Two multiplicative limits used to make the
+  effective rate ~5.7× short of 1600 Hz:
+  1. **one batch per loop pass** — throughput was `8 samples ÷ draining-pass
+     period`; the bench measured `rate=` ≈ 1300–1500 per 5 s ≈ **280/s**,
+     i.e. one batch per **~28.6 ms** pass (loop-pass latency: `delay(1)`,
+     paced BLE fragment sends that block on TX credits, Serial), while
+     1600 Hz paired needs a batch every **5 ms**;
+  2. **I2C left at the 100 kHz default** — the library never raises the
+     clock and its `begin()` (re)creates the mbed I2C object, so one batch
+     load (int-status + fifo-length + 96-byte FIFO read) blocked **~10 ms**
+     for 5 ms of sensor data: an independent **~800 samples/s ceiling**.
+  The fix drains every available batch per pass and calls
+  `Wire1.setClock(400000)` **after** `imu.begin()` (BMI270 spec limit;
+  ~2.5 ms per batch load); the 2 ms interrupt-miss fallback is unchanged.
+  **Expected after the fix: `rate=` ≈ 8000 per 5 s heartbeat and
+  `fifoOverflows` ≈ 0 during violent shake — implemented and
+  host/compile-verified, pending the bench round (not hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
@@ -230,7 +252,7 @@ The firmware also runs the empty-list hash self-check at boot
 |------|-------|--------|
 | `arduino-cli compile` (this sketch) | CI `build-firmware`, run locally | codegen/link for the real target |
 | `arduino-cli compile nano-serial-check` | CI `build-firmware`, `renode-check` | unchanged baseline sketch |
-| `build/contract_golden_test` | CI `build-firmware` | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash, non-finite discard, sanitize/clamp, stamp monotonicity (host) |
+| `build/contract_golden_test` | CI `build-firmware`, run locally | canonical JSON + SHA-256 vs `protocol/golden/`, chunk byte-pin, record-summary hash, non-finite discard, sanitize/clamp, stamp monotonicity, loss-detector semantics incl. the sustained 280/s drain-rate deficit (host) |
 | `build/segmentation_test` | CI `build-firmware`, run locally | the five onset triggers (rearward/lateral/vertical/yaw/pitch): crossing opens, below does not, sign conventions, close timing, unchanged recoil/unknown label rule (host) |
 | Renode bench check | CI `renode-check` | **`nano-serial-check` only** — emulated UART/LED boot smoke |
 | `protocol/validate.sh` | run locally (python3 + shasum) | golden hashes recompute byte-exactly |
@@ -264,9 +286,11 @@ once a board is available.
   be built is discarded whole and counted in identity's `discardedChunks`
   (never notified, never logged), with the value formatted before its
   separator is written so a failed buffer cannot contain `,,`. The counters
-  stay visible in identity/heartbeat; **the real cure is the task-2.4
-  drain/bulk path** (sync while capture is stopped, so the FIFO cannot
-  overrun during transfer).
+  stay visible in identity/heartbeat; the live-capture drain is now a
+  **bulk path** (see Capture → Drain, pending bench), and **the remaining
+  cure for multi-chunk sync is the task-2.4 post-session bulk path**
+  (sync while capture is stopped, so the FIFO cannot overrun during
+  transfer).
 - **Mid-send stall (root cause of a stalled transfer seen in live
   testing):** ArduinoBLE's notify path calls `HCI.sendAclPkt`, which
   busy-waits for TX credits (`while (_pendingPkt >= _maxPkt) poll();`) and
@@ -277,8 +301,9 @@ once a board is available.
   adaptive pacing keeps the credit pool from emptying, so capture,
   heartbeat, and control keep running for the whole transfer; blocked sends
   surface in `txStalls`. Long transfers still share the loop with live
-  capture — the task-2.4 post-session bulk path remains the clean long-term
-  answer for multi-chunk sync.
+  capture — the bulk drain (Capture → Drain) now catches the FIFO up
+  within one pass after any send stall, and the task-2.4 post-session
+  bulk path remains the clean long-term answer for multi-chunk sync.
 - No calibration yet (task 2.5): samples are board-frame, not bore-frame.
 - RAM: ~132 KB static of 256 KB (50 %) — chunk buffer (32 KB), ring
   (16 KB), segment store (~8 KB) dominate; all are named constants in the
