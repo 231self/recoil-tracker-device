@@ -95,7 +95,9 @@ Flash (needs a Micro-B **USB data** cable — deferred until a board is
 available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
-self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
+self-check (`SELF_CHECK_OK empty-list 4f53cda1…` and
+`SELF_CHECK_OK drain-batch-us=…` — the drain-path batch-load timing),
+session events, and a
 5-second heartbeat. Throughput is visible directly: `rate=` is the number
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
 capture rate** (a flat `rate` far below that means the drain path is
@@ -119,28 +121,46 @@ segment yet this session), chunk state,
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix):** `ImuCapture::poll()`
-  **empties the FIFO completely on every call** — repeated 8-sample
-  watermark batches within one pass until the library reports none,
-  bounded by `kMaxBatchesPerPass` (64 batches = one ring's worth) so a
-  single pass can never overrun the ring (the consumer pops the whole
-  ring right after `poll()`). Two multiplicative limits used to make the
-  effective rate ~5.7× short of 1600 Hz:
-  1. **one batch per loop pass** — throughput was `8 samples ÷ draining-pass
-     period`; the bench measured `rate=` ≈ 1300–1500 per 5 s ≈ **280/s**,
-     i.e. one batch per **~28.6 ms** pass (loop-pass latency: `delay(1)`,
-     paced BLE fragment sends that block on TX credits, Serial), while
-     1600 Hz paired needs a batch every **5 ms**;
-  2. **I2C left at the 100 kHz default** — the library never raises the
-     clock and its `begin()` (re)creates the mbed I2C object, so one batch
-     load (int-status + fifo-length + 96-byte FIFO read) blocked **~10 ms**
-     for 5 ms of sensor data: an independent **~800 samples/s ceiling**.
-  The fix drains every available batch per pass and calls
-  `Wire1.setClock(400000)` **after** `imu.begin()` (BMI270 spec limit;
-  ~2.5 ms per batch load); the 2 ms interrupt-miss fallback is unchanged.
-  **Expected after the fix: `rate=` ≈ 8000 per 5 s heartbeat and
-  `fifoOverflows` ≈ 0 during violent shake — implemented and
-  host/compile-verified, pending the bench round (not hardware-verified).**
+- **Drain (bulk path — gap report P0-3 fix, two rounds):**
+  `ImuCapture::poll()` **empties the FIFO completely on every call** —
+  repeated drain batches within one pass, bounded by
+  `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
+  pass can never overrun the ring (the consumer pops the whole ring
+  right after `poll()`).
+  1. **Round 1 (280/s → 819/s):** one 8-sample batch per loop pass made
+     throughput follow loop-pass latency (bench: `rate=` ≈ 1300–1500 per
+     5 s = **280/s** = one batch per ~28.6 ms pass), and I2C sat at the
+     100 kHz default. Fixed with the multi-batch bulk loop +
+     `Wire1.setClock(400000)` **after** `imu.begin()` (the library
+     `begin()` recreates the mbed I2C object).
+  2. **Round 2 (819/s → target 1600/s):** the bench still read
+     `rate=` **4096 per 5 s = 819/s** (a real count — `rateAccum` is
+     `uint32_t` end-to-end; no metric cap). One `accelerationAvailable()`
+     batch load = **3 register reads = 6 I2C transactions** and costs
+     `B = window/512 ∈ [9.77, 10.23]` ms. A 100 kHz bus is *eliminated*
+     by arithmetic: with the driver's 450 µs advanced-power-save delays
+     active (`aps_status` stays `ENABLE` — nothing disables it), a
+     100 kHz batch would cost ≥ 11.3 ms → ≤ 709/s → ≤ 3713/5 s < 4096,
+     so the 400 kHz clock **is** effective (2.42 ms wire time at
+     410.256 kbps) and the residual ≈ 6.00 ms is fixed cost ≈ **1 ms ×
+     the 6 transactions** on this mbed/nrfx path. The batch budget at
+     1600 Hz paired is 5 ms — six transactions can never fit.
+     **Fix:** the stock `DRDY → INT1` mapping is dropped (FIFO capture
+     never uses data-ready interrupts), so INT1 is a **pure non-latched
+     FWM level**, and the watermark is raised to the drain batch
+     (**16 pairs / 192 B**): pin-high then guarantees a full batch,
+     which loads with **one register read (2 transactions)**. The
+     library `available()` stays as the fallback when the pin gate fails
+     boot verification (the stock 96-byte watermark is restored then).
+     `push()` spaces stamps by the actual batch size.
+  - **Boot self-check:** `SELF_CHECK_OK drain-batch-us=<t>` prints the
+    measured fast-path batch load once at boot (budget: **≤ 10000 µs** =
+    16 pairs of sensor time at 1600 Hz; ≈ 10000 would mean the bus is
+    back at 100 kHz). It is a boot line, not a heartbeat field.
+  **Expected after round 2: capacity ≈ 2300 samples/s → `rate=` ≈ 8000
+  per 5 s heartbeat and `fifoOverflows` ≈ 0 — implemented and
+  host/compile-verified, pending the bench round (not
+  hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
