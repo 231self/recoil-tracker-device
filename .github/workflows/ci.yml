@@ -53,6 +53,20 @@ jobs:
             -o build/tx_pump_test
           ./build/tx_pump_test
 
+      - name: Segmentation trigger tests (host)
+        # Multi-axis onset triggers (rearward/lateral/vertical/yaw/pitch):
+        # a crossing opens, a below-threshold signal does not, the sign
+        # conventions (lateral/yaw/pitch symmetric, vertical sign-strict),
+        # the close timing (release -> post-context -> emission), and the
+        # unchanged recoil/unknown label rule.
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/segmentation_test.cpp \
+            firmware/recoil-tracker/segmentation.cpp \
+            -o build/segmentation_test
+          ./build/segmentation_test
+
   renode-check:
     runs-on: ubuntu-latest
     steps:
