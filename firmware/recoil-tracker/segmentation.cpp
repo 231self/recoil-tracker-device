@@ -26,6 +26,8 @@ void Segmenter::reset(const SegmenterConfig& config) {
   onsetStreak_ = 0;
   postRemaining_ = 0;
   peakAccelAbs_ = peakGyroAbs_ = 0.0f;
+  onsetKind_ = Trigger::None;
+  trigger_ = Trigger::None;
   haveLastSample_ = false;
   seq_ = 0;
   emitted_ = 0;
@@ -70,9 +72,11 @@ contract::SegmentRecord Segmenter::closeEvent(uint32_t nowMs) {
   snprintf(idStore, sizeof idStore, "s%lu", (unsigned long)seq_++);
 
   seg.segmentId = idStore;
-  // Rearward onset with a muzzle-flip rotation => recoil; an onset without
-  // the flip signature falls back to unknown (spec: sharp onset with
-  // rearward acceleration AND muzzle-flip rotation).
+  // Label rule is unchanged by the multi-axis triggers: only a rearward
+  // (accel-axis) peak AND the muzzle-flip gyro signature give recoil — an
+  // onset opened by any other trigger falls back to unknown unless the
+  // rearward signature is present in the same window (spec: sharp onset
+  // with rearward acceleration AND muzzle-flip rotation).
   bool flipSignature = peakGyroAbs_ >= config_.flipGyroThresholdRadS;
   bool accelSignature =
       peakAccelAbs_ >= config_.rearwardAccelThresholdMps2;
@@ -94,6 +98,88 @@ contract::SegmentRecord Segmenter::closeEvent(uint32_t nowMs) {
   return seg;
 }
 
+Trigger Segmenter::evalTrigger(
+    const ImuCapture::Sample& sample) const {
+  // Priority order: the rearward trigger is checked first so a rearward
+  // onset behaves exactly as before the multi-axis triggers landed.
+  if (fabsf(sample.accelMps2[config_.rearwardAxis]) >=
+      config_.rearwardAccelThresholdMps2) {
+    return Trigger::Rearward;
+  }
+  // New triggers are strict inequalities, matching the spec's "> +/-4 g",
+  // "< -3 g", "> +/-600", "> +/-450" wording (rearward keeps its
+  // historical >=).
+  if (fabsf(sample.accelMps2[config_.lateralAxis]) >
+      config_.lateralAccelThresholdMps2) {
+    return Trigger::Lateral;
+  }
+  if (sample.accelMps2[config_.verticalAxis] <
+      -config_.verticalAccelThresholdMps2) {
+    return Trigger::Vertical;  // Z up: sign-strict, downward only
+  }
+  if (fabsf(sample.gyroRadS[config_.yawRateAxis]) >
+      config_.yawRateThresholdRadS) {
+    return Trigger::Yaw;
+  }
+  if (fabsf(sample.gyroRadS[config_.pitchRateAxis]) >
+      config_.pitchRateThresholdRadS) {
+    return Trigger::Pitch;
+  }
+  return Trigger::None;
+}
+
+float Segmenter::triggerSignal(const ImuCapture::Sample& sample,
+                               Trigger trigger) const {
+  switch (trigger) {
+    case Trigger::Rearward:
+      return fabsf(sample.accelMps2[config_.rearwardAxis]);
+    case Trigger::Lateral:
+      return fabsf(sample.accelMps2[config_.lateralAxis]);
+    case Trigger::Vertical:
+      // Downward magnitude (Z is up): a downward slam decays toward 0 as
+      // accelZ rises through -exit, symmetric with the other triggers.
+      return -sample.accelMps2[config_.verticalAxis];
+    case Trigger::Yaw:
+      return fabsf(sample.gyroRadS[config_.yawRateAxis]);
+    case Trigger::Pitch:
+      return fabsf(sample.gyroRadS[config_.pitchRateAxis]);
+    case Trigger::None:
+      break;
+  }
+  return 0.0f;
+}
+
+float Segmenter::triggerExitThreshold(Trigger trigger) const {
+  switch (trigger) {
+    case Trigger::Rearward:
+    case Trigger::Lateral:
+    case Trigger::Vertical:
+      return config_.exitAccelThresholdMps2;
+    case Trigger::Yaw:
+    case Trigger::Pitch:
+      return config_.exitGyroThresholdRadS;
+    case Trigger::None:
+      break;
+  }
+  return 0.0f;
+}
+
+const char* Segmenter::lastTriggerName() const {
+  switch (trigger_) {
+    case Trigger::Yaw:
+      return "yaw";
+    case Trigger::Pitch:
+      return "pitch";
+    case Trigger::Rearward:
+    case Trigger::Lateral:
+    case Trigger::Vertical:
+      return "axis";  // any accelerometer-axis onset
+    case Trigger::None:
+      break;
+  }
+  return "none";
+}
+
 bool Segmenter::push(const ImuCapture::Sample& sample,
                      contract::SegmentRecord& out) {
   const int axis = config_.rearwardAxis;
@@ -109,13 +195,25 @@ bool Segmenter::push(const ImuCapture::Sample& sample,
   switch (state_) {
     case State::Idle: {
       pushPre(sample);
-      if (gap) onsetStreak_ = 0;
-      if (rearward >= config_.rearwardAccelThresholdMps2) {
+      if (gap) {
+        onsetStreak_ = 0;
+        onsetKind_ = Trigger::None;
+      }
+      // Same open rule as the rearward path: minOnsetSamples consecutive
+      // samples over the onset threshold. The streak belongs to ONE
+      // trigger — a different trigger crossing restarts it at 1.
+      const Trigger kind = evalTrigger(sample);
+      if (kind == Trigger::None) {
+        onsetStreak_ = 0;
+        onsetKind_ = Trigger::None;
+      } else if (kind == onsetKind_) {
         onsetStreak_++;
       } else {
-        onsetStreak_ = 0;
+        onsetKind_ = kind;
+        onsetStreak_ = 1;
       }
       if (onsetStreak_ >= config_.minOnsetSamples) {
+        trigger_ = onsetKind_;
         beginEvent(sample);
         peakAccelAbs_ = rearward;
         peakGyroAbs_ = gyroAbs;
@@ -131,7 +229,9 @@ bool Segmenter::push(const ImuCapture::Sample& sample,
       appendToStore(sample);
       if (rearward > peakAccelAbs_) peakAccelAbs_ = rearward;
       if (gyroAbs > peakGyroAbs_) peakGyroAbs_ = gyroAbs;
-      if (rearward < config_.exitAccelThresholdMps2) {
+      // Same close rule as the rearward path, evaluated on the signal of
+      // the trigger that opened the event.
+      if (triggerSignal(sample, trigger_) < triggerExitThreshold(trigger_)) {
         state_ = State::PostContext;
         postRemaining_ = config_.postContextSamples;
       } else if (storeCount_ >= kMaxSegmentSamples) {

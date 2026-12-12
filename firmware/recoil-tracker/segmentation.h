@@ -1,11 +1,17 @@
-// Segmentation stub: onset detection placeholder that turns raw capture
-// samples into labeled contract SegmentRecords.
+// Onset detection: turns raw capture samples into labeled contract
+// SegmentRecords.
 //
-// Real tuning (thresholds, directional priors, non-recoil classes) is
-// OpenSpec task 2.2 — later. This stub implements the class structure and
-// the two labels the skeleton can honestly produce:
-//   recoil  — rearward-accel onset + muzzle-flip gyro signature
-//   unknown — an onset that lacks the flip signature (fallback)
+// Onset triggers (OpenSpec task 2.2 remainder): the rearward-accel
+// trigger plus the multi-axis triggers (lateral, vertical, yaw, pitch) in
+// the bore frame — all share the same open/close rules (streak of
+// minOnsetSamples to open, drop below the trigger's exit threshold into
+// the postContextSamples window to close, timestamp-gap and window-cap
+// aborts). The labels stay exactly as before:
+//   recoil  — rearward-axis accel peak + muzzle-flip gyro signature
+//   unknown — anything else (an onset without the full signature)
+// The onset trigger never changes the label. The non-recoil movement
+// classes (tremor, trigger-press, rack, mag-change, holster, bump) are
+// still OpenSpec task 2.2 tuning.
 // Segment ids are s0, s1, ... per session; algorithmVersion travels on
 // every record (provenance, sync-contract spec).
 #ifndef RECOIL_TRACKER_SEGMENTATION_H
@@ -27,11 +33,46 @@ struct SegmenterConfig {
   float flipGyroThresholdRadS = 3.5f;
   uint16_t minOnsetSamples = 4;        // ~2.5 ms above onset threshold
   uint16_t postContextSamples = 96;    // 60 ms after release @1600 Hz
-  // Rearward axis in the board frame — placeholder until the bore-frame
+  // Rearward axis in the bore frame (-X toward the shooter; fabsf makes
+  // the sign irrelevant). Was 1 (a placeholder that predates the bore-frame
+  // spec) — that value collided with the spec's Y = lateral axis and would
+  // have made the lateral trigger unreachable, so the default now follows
+  // the housing-spec frame. Still provisional until the bore-frame
   // calibration routine (OpenSpec task 2.5) fixes the alignment.
-  int8_t rearwardAxis = 1;
+  int8_t rearwardAxis = 0;
   int32_t algorithmVersion = 1;
+
+  // Multi-axis motion triggers (OpenSpec task 2.2 remainder), thresholds
+  // in protocol SI units, axis indices in the housing-spec bore frame
+  // (+X toward the muzzle, Y lateral, Z up when the pistol is level).
+  // Sign conventions follow the spec text literally:
+  //   lateral  |aY| > 4 g          spec writes "+/-4 g"  -> symmetric
+  //   vertical  aZ < -3 g          spec writes "< -3 g"  -> sign-strict:
+  //                                Z is up, so only a DOWNWARD impulse
+  //                                opens this trigger (a +Z spike must not)
+  //   yaw      |wZ| > 600 deg/s    spec writes "+/-"     -> symmetric
+  //   pitch    |wY| > 450 deg/s    spec writes "+/-"     -> symmetric
+  // The lateral threshold sits just under the sanitizer's +-4 g clamp
+  // (39.2266 m/s^2), so a saturated reading can still cross it.
+  float lateralAccelThresholdMps2 = 39.2f;   // 4 g (4 * 9.8)
+  float verticalAccelThresholdMps2 = 29.4f;  // 3 g (3 * 9.8), fires on -Z
+  float yawRateThresholdRadS = 10.472f;      // 600 deg/s
+  float pitchRateThresholdRadS = 7.854f;     // 450 deg/s
+  // Release threshold for the rate triggers (accel triggers use
+  // exitAccelThresholdMps2): an event closes once the opening rate falls
+  // below this — between the rest noise floor and the onset threshold.
+  float exitGyroThresholdRadS = 1.75f;       // ~100 deg/s
+  // Axis indices for the new triggers — provisional like rearwardAxis:
+  // the samples are still board-frame until task 2.5 calibration.
+  int8_t lateralAxis = 1;    // bore-frame Y (lateral)
+  int8_t verticalAxis = 2;   // bore-frame Z (up)
+  int8_t yawRateAxis = 2;    // yaw = rotation about Z
+  int8_t pitchRateAxis = 1;  // pitch = rotation about Y
 };
+
+// Which threshold opened an event. Recorded for observability only
+// (heartbeat trigger= field): the label never depends on it.
+enum class Trigger : uint8_t { None, Rearward, Lateral, Vertical, Yaw, Pitch };
 
 // Feeds samples from ImuCapture and emits completed segments. One segment
 // is emitted per detected onset; the sample store stays valid until the
@@ -51,7 +92,18 @@ class Segmenter {
 
   uint32_t segmentsEmitted() const { return emitted_; }
 
+  // Heartbeat spelling of the trigger that opened the event in flight
+  // (else the last emitted one): "axis" for any accelerometer-axis onset
+  // (rearward/lateral/vertical), "yaw"/"pitch" for the rate triggers,
+  // "none" before the first event.
+  const char* lastTriggerName() const;
+
  private:
+  // Highest-priority trigger crossed by this sample (None if none).
+  Trigger evalTrigger(const ImuCapture::Sample& sample) const;
+  // Opening signal of a trigger (>= 0), and its release threshold.
+  float triggerSignal(const ImuCapture::Sample& sample, Trigger trigger) const;
+  float triggerExitThreshold(Trigger trigger) const;
   enum class State : uint8_t { Idle, InEvent, PostContext };
 
   void beginEvent(const ImuCapture::Sample& sample);
@@ -75,6 +127,8 @@ class Segmenter {
 
   // Event tracking.
   uint16_t onsetStreak_ = 0;
+  Trigger onsetKind_ = Trigger::None;  // trigger owning the open streak
+  Trigger trigger_ = Trigger::None;    // in-flight (else last) event trigger
   uint16_t postRemaining_ = 0;
   float peakAccelAbs_ = 0.0f;
   float peakGyroAbs_ = 0.0f;

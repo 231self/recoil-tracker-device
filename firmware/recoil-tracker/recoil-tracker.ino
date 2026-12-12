@@ -290,6 +290,8 @@ void loop() {
     Serial.print(imuCapture.saturatedSamples());
     Serial.print(" segments=");
     Serial.print(segmenter.segmentsEmitted());
+    Serial.print(" trigger=");
+    Serial.print(segmenter.lastTriggerName());  // axis|yaw|pitch|none
     Serial.print(" segDropped=");
     Serial.print(droppedSegments);
     Serial.print(" chunk=");

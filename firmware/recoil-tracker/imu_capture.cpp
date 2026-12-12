@@ -1,5 +1,10 @@
 #include "imu_capture.h"
 
+// Arduino.h stays in the implementation: the header is pure C++ so the
+// host tests in firmware/host-tests/ can include it (same convention as
+// sample_sanitizer.h).
+#include <Arduino.h>
+
 #include <Arduino_BMI270_BMM150.h>
 #include <math.h>
 

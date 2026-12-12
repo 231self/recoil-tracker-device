@@ -10,7 +10,6 @@
 #ifndef RECOIL_TRACKER_IMU_CAPTURE_H
 #define RECOIL_TRACKER_IMU_CAPTURE_H
 
-#include <Arduino.h>
 #include <stddef.h>
 #include <stdint.h>
 
