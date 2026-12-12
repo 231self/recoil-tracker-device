@@ -389,6 +389,36 @@ void testLossDetector() {
         "reset() zeroes the counter (session start / boot)");
 }
 
+// Regression: the capture-drain throughput root cause (gap P0-3) is a
+// SUSTAINED rate deficit, not a single stall. At the bench-measured
+// ~280 samples/s (one 8-sample watermark batch per ~28.6 ms loop pass)
+// while stamps keep advancing with wall time, the deficit grows
+// (1600 - 280) = 1320 samples/s and fires a 200-sample loss quantum
+// ~6.6 times/s — 32 events per 5 s heartbeat window, matching the
+// pre-fix bench (~25-30 per 5 s). The bulk-drain fix must instead look
+// like the healthy 1600 Hz timeline (zero events).
+void testLossDetectorSustainedDeficit() {
+  const uint32_t kThreshold = 200;  // firmware value: 125 ms at 1600 Hz
+
+  // Pre-fix throughput: 1400 delivered samples per 5 s (280/s), stamped
+  // on the wall-clock timeline (drain-anchored) -> 32 discrete events.
+  capture::LossDetector slow;
+  for (uint32_t i = 0; i < 1400; i++) {
+    slow.observe(uint32_t(uint64_t(i) * 1000u / 280u), kThreshold);
+  }
+  check(slow.events == 32, "sustained 280/s -> 32 events per 5 s",
+        std::to_string(slow.events));
+
+  // Fixed throughput: the full 8000 samples of the same 5 s window ->
+  // deficit never reaches one quantum -> zero events.
+  capture::LossDetector fixed;
+  for (uint32_t i = 0; i < 8000; i++) {
+    fixed.observe((i * 5u) / 8u, kThreshold);
+  }
+  check(fixed.events == 0, "sustained 1600/s -> 0 events per 5 s",
+        std::to_string(fixed.events));
+}
+
 int main(int argc, char** argv) {
   const char* goldenDir = argc > 1 ? argv[1] : nullptr;
 
@@ -402,6 +432,7 @@ int main(int argc, char** argv) {
   testSanitizeSample();
   testStampGridMonotonic();
   testLossDetector();
+  testLossDetectorSustainedDeficit();
 
   if (failures == 0) {
     std::printf("GOLDEN_CROSSCHECK_OK %s\n", kGoldenSegmentHash);
