@@ -22,11 +22,20 @@ class ImuCapture {
   static constexpr size_t kRingCapacity = 512;
   static constexpr float kSampleRateHz = 1600.0f;
   static constexpr uint8_t kFifoBatchSize = 8;  // library watermark batch
-  // Bulk drain bound: at most one ring's worth of FIFO batches per poll()
+  // Drain batch (pairs of accel+gyro): the FIFO watermark AND the direct
+  // read size used by the watermark fast path. INT1 is a non-latched level
+  // while the FIFO holds >= kDrainBatchPairs pairs, so a pin-high batch can
+  // be loaded with ONE register read (2 I2C transactions) instead of the
+  // library available()'s three register reads (6 transactions) — on this
+  // core each transaction carries ~1 ms of fixed cost beyond wire time, so
+  // transactions dominate the batch budget (16 pairs = 10 ms of sensor
+  // time at 1600 Hz; the boot self-check prints the measured load time).
+  static constexpr uint8_t kDrainBatchPairs = 16;
+  // Bulk drain bound: at most one ring's worth of drain batches per poll()
   // pass. The consumer pops the whole ring immediately after poll(), so a
   // single pass can push exactly kRingCapacity samples without overrunning
   // the ring; bigger backlogs drain over consecutive passes.
-  static constexpr int kMaxBatchesPerPass = kRingCapacity / kFifoBatchSize;
+  static constexpr int kMaxBatchesPerPass = kRingCapacity / kDrainBatchPairs;
 
   // Saturation/clamp flag bits live in sample_sanitizer.h (capture::kSat*).
 
@@ -44,9 +53,11 @@ class ImuCapture {
 
   // Drains the FIFO into the ring buffer. Call from loop() when the
   // watermark interrupt fired (or as a periodic fallback). Each call
-  // empties the FIFO completely (bulk path — repeated 8-sample watermark
-  // batches within one pass) instead of taking one batch per loop pass,
-  // so throughput follows the 1600 Hz ODR rather than loop-pass latency.
+  // empties the FIFO completely (bulk path — repeated drain batches within
+  // one pass) instead of taking one batch per loop pass, so throughput
+  // follows the 1600 Hz ODR rather than loop-pass latency. Batches with
+  // INT1 high load through the 2-transaction watermark fast path; the
+  // library available() stays as the fallback.
   void poll();
 
   bool pop(Sample& out);
@@ -65,6 +76,8 @@ class ImuCapture {
 
  private:
   void push(const float accelG[3], const float gyroDps[3], uint32_t nowMs);
+  // Pops every pending batch pair (fast or library path) into push().
+  void popPendingBatch();
 
   Sample ring_[kRingCapacity];
   volatile uint32_t head_ = 0;  // monotonic; slot = head % kRingCapacity
@@ -86,8 +99,12 @@ class ImuCapture {
   // FIFO batch drain bookkeeping (single-threaded, loop context).
   int pendingInBatch_ = 0;
   int poppedInBatch_ = 0;
+  int batchPairs_ = 0;      // pairs in the batch currently being popped
   uint32_t batchDrainMs_ = 0;
   uint32_t lastPollMs_ = 0;
+  // Boot-lifetime drain-path self-check state (see imu_capture.cpp).
+  bool drainChecked_ = false;
+  bool pinGateOk_ = false;  // INT1 level gate verified at boot
 };
 
 #endif  // RECOIL_TRACKER_IMU_CAPTURE_H

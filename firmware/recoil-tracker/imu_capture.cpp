@@ -9,6 +9,9 @@
 #include <Arduino_BMI270_BMM150.h>
 #include <math.h>
 
+// mbed HAL GPIO — level read of the BMI270 INT1 (watermark) pin.
+#include "hal/gpio_api.h"
+
 namespace {
 
 // Unit conversions (library reports g and deg/s; protocol requires SI).
@@ -25,12 +28,85 @@ const capture::SanitizeLimits kSanitizeLimits;
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
 // reuses its pin/config setup with the 1600 Hz paired ODR required by
 // OpenSpec task 2.1 (bore-frame capture at 1.6 kHz).
+//
+// It also owns the drain fast path: a saved bmi2_dev* for direct FIFO
+// reads, and a GPIO level read of INT1 (the non-latched FWM output).
+// With ONLY FWM mapped to INT1 (the stock DRDY mapping is dropped —
+// FIFO capture never uses data-ready interrupts), INT1 is high exactly
+// while the FIFO holds >= kDrainBatchPairs pairs, which is the free
+// data-ready gate for a single-read batch load.
 class TrackerImu : public BoschSensorClass {
  public:
   TrackerImu() : BoschSensorClass(Wire1) {}
 
+  struct bmi2_dev* dev() const { return dev_; }
+
+  // True while the FIFO holds at least one drain batch (INT1/FWM level).
+  bool watermarkLevel() {
+    if (BMI270_INT1 == NC) return false;
+    if (!int1GpioReady_) {
+      // Input mode only; the sensor drives INT1 push-pull (see
+      // int_pin_cfg above), so no pull is required. GPIOTE (the
+      // library's InterruptIn) is configured separately and untouched.
+      gpio_init_in(&int1Gpio_, BMI270_INT1);
+      int1GpioReady_ = true;
+    }
+    return gpio_read(&int1Gpio_) != 0;
+  }
+
+  // Loads one drain batch with a SINGLE FIFO register read (2 I2C
+  // transactions: register address + kDrainBatchPairs*12 data bytes).
+  // Caller must have verified watermarkLevel() — the non-latched INT1
+  // level guarantees a full batch is present, so no fifo-length read is
+  // needed. Returns the pair count (>0) or 0 on I2C/parse failure.
+  int loadWatermarkBatch() {
+    fastFrame_.data = fastData_;
+    fastFrame_.length = sizeof fastData_;
+    if (dev_ == nullptr ||
+        bmi2_read_fifo_data(&fastFrame_, dev_) != BMI2_OK) {
+      return 0;
+    }
+    uint16_t n = ImuCapture::kDrainBatchPairs;
+    if (bmi2_extract_accel(fastAccel_, &n, &fastFrame_, dev_) != BMI2_OK ||
+        n == 0) {
+      return 0;
+    }
+    uint16_t ng = n;
+    if (bmi2_extract_gyro(fastGyro_, &ng, &fastFrame_, dev_) != BMI2_OK ||
+        ng != n) {
+      return 0;
+    }
+    fastRemaining_ = n;
+    return int(n);
+  }
+
+  bool hasFastBatch() const { return fastRemaining_ != 0; }
+
+  // Serves the next pair of the fast batch in the exact order the
+  // library path uses (extracted arrays from the END backwards —
+  // BoschSensorClass serves accel_data[samples_count-1-available]), so
+  // push()'s drain-time stamp spacing sees an identical sequence.
+  // Board-frame mapping and scale factors mirror
+  // BoschSensorClass::readAcceleration/readGyroscope for
+  // TARGET_ARDUINO_NANO33BLE (x=-y, y=-x, z=z; g and dps divisors).
+  bool popFastPair(float accelG[3], float gyroDps[3]) {
+    if (fastRemaining_ == 0) return false;
+    uint16_t idx = uint16_t(fastRemaining_ - 1);
+    const bmi2_sens_axes_data& a = fastAccel_[idx];
+    const bmi2_sens_axes_data& g = fastGyro_[idx];
+    accelG[0] = -float(a.y) / 8192.0f;
+    accelG[1] = -float(a.x) / 8192.0f;
+    accelG[2] = float(a.z) / 8192.0f;
+    gyroDps[0] = -float(g.y) / 16.384f;
+    gyroDps[1] = -float(g.x) / 16.384f;
+    gyroDps[2] = float(g.z) / 16.384f;
+    fastRemaining_--;
+    return true;
+  }
+
  protected:
   int8_t configure_sensor(struct bmi2_dev* dev) override {
+    dev_ = dev;
     int8_t rslt;
     uint8_t sens_list[2] = {BMI2_ACCEL, BMI2_GYRO};
 
@@ -57,13 +133,28 @@ class TrackerImu : public BoschSensorClass {
 
     rslt = bmi2_set_int_pin_config(&int_pin_cfg, dev);
     if (rslt != BMI2_OK) return rslt;
-    rslt = bmi2_map_data_int(BMI2_DRDY_INT, BMI2_INT1, dev);
+    // NOTE: no BMI2_DRDY_INT -> INT1 mapping (the stock driver maps it).
+    // FIFO capture never uses data-ready interrupts, and leaving DRDY off
+    // INT1 keeps the pin a PURE watermark level — that level is the fast
+    // path's free data-ready gate (ContinuousMode.begin() maps FWM).
+    rslt = bmi2_map_data_int(BMI2_FWM_INT, BMI2_INT1, dev);
     if (rslt != BMI2_OK) return rslt;
     rslt = bmi2_set_sensor_config(sens_cfg, 2, dev);
     if (rslt != BMI2_OK) return rslt;
     rslt = bmi2_sensor_enable(sens_list, 2, dev);
     return rslt;
   }
+
+ private:
+  struct bmi2_dev* dev_ = nullptr;  // set during configure_sensor
+  gpio_t int1Gpio_{};
+  bool int1GpioReady_ = false;
+  // Fast-batch buffers (single capture instance, loop context only).
+  bmi2_fifo_frame fastFrame_{};
+  uint8_t fastData_[ImuCapture::kDrainBatchPairs * (6 + 6)];
+  bmi2_sens_axes_data fastAccel_[ImuCapture::kDrainBatchPairs];
+  bmi2_sens_axes_data fastGyro_[ImuCapture::kDrainBatchPairs];
+  uint16_t fastRemaining_ = 0;
 };
 
 TrackerImu imu;
@@ -83,11 +174,22 @@ constexpr uint32_t kLossEventSamples = 200;
 // I2C clock for the FIFO drain. The library never raises it, and its
 // begin() (re)creates the mbed I2C object at the 100 kHz default, so the
 // clock is set explicitly AFTER imu.begin(). At 100 kHz one batch load
-// (int-status + fifo-length + 96-byte FIFO read) blocks ~10 ms for 5 ms
-// of sensor data — a hard ~800 samples/s ceiling against the 1600 Hz
-// paired ODR. The BMI270 is specified up to 400 kHz, where the same load
-// takes ~2.5 ms (verified on the bench round — not yet run).
+// (int-status + fifo-length + FIFO read) blocks ~10 ms for 5 ms of sensor
+// data — a hard ~800 samples/s ceiling against the 1600 Hz paired ODR.
+// The BMI270 is specified up to 400 kHz, where the same load takes ~2.5 ms
+// of wire time (the boot self-check prints the measured load time).
 constexpr uint32_t kI2CClockHz = 400000;
+
+// Batch-load budget for the boot self-check: one drain batch of
+// kDrainBatchPairs pairs must load within the time kDrainBatchPairs pairs
+// are produced (16 * 625 us = 10 ms at 1600 Hz) for the drain to keep up
+// with the ODR. A ~10000 us reading means the load is wire-time-bound at
+// ~100 kHz; a ~4-7 ms reading means the 400 kHz clock is active.
+constexpr uint32_t kBatchBudgetUs =
+    uint32_t(ImuCapture::kDrainBatchPairs) * 625u;
+// How long the self-check waits for the first watermark level (the FIFO
+// reaches kDrainBatchPairs pairs in 12 ms at 1600 Hz).
+constexpr uint32_t kPinWaitTimeoutMs = 250;
 
 }  // namespace
 
@@ -115,18 +217,70 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     Wire1.setClock(kI2CClockHz);
     imu.onInterrupt(onWatermarkInterrupt);
     imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
+    // Re-assert the clock after the library's last I2C configuration
+    // (setContinuousMode writes FIFO/int registers), then raise the
+    // watermark to the drain batch: with INT1 (non-latched FWM) as the
+    // level gate, pin-high guarantees kDrainBatchPairs pairs are present
+    // and one register read loads them all.
+    Wire1.setClock(kI2CClockHz);
+    if (imu.dev() != nullptr) {
+      bmi2_set_fifo_wm(uint16_t(kDrainBatchPairs * (6 + 6)), imu.dev());
+    }
     hwStarted_ = true;
   }
   hardwareOk_ = true;
+
+  // Boot self-check for the drain path (printed once, follows the
+  // SELF_CHECK_* boot-line convention). Times ONE batch load on the exact
+  // path poll() uses and delivers the batch, so the bench log shows the
+  // real load cost against the keep-up budget:
+  //   drain-batch-us <= 10000  -> drain can keep up with 1600 Hz
+  //   ~10000                 -> I2C still at its 100 kHz default
+  // If the INT1 level never rises (pin gate unusable), fall back to the
+  // library available() gate with the stock 96-byte watermark for the
+  // rest of the boot — no worse than the pre-fast-path behaviour.
+  if (!drainChecked_) {
+    drainChecked_ = true;
+    uint32_t waitStart = millis();
+    uint32_t batchUs = 0;
+    int batch = 0;
+    while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs) {
+      if (imu.watermarkLevel()) {
+        uint32_t t0 = micros();
+        batch = imu.loadWatermarkBatch();
+        batchUs = micros() - t0;
+        if (batch > 0) break;
+      }
+      delay(1);
+    }
+    pinGateOk_ = batch > 0;
+    if (!pinGateOk_ && imu.dev() != nullptr) {
+      // Pin gate unusable: restore the stock watermark so the library
+      // available() fallback keeps its full visibility.
+      bmi2_set_fifo_wm(uint16_t(kFifoBatchSize * (6 + 6)), imu.dev());
+    }
+    if (batch > 0) {
+      // Deliver the measured batch — no data loss at session start.
+      pendingInBatch_ = batch;
+      poppedInBatch_ = 0;
+      batchPairs_ = batch;
+      batchDrainMs_ = millis();
+      popPendingBatch();
+    }
+    bool ok = pinGateOk_ && batchUs <= kBatchBudgetUs;
+    Serial.print(ok ? "SELF_CHECK_OK drain-batch-us="
+                    : "SELF_CHECK_FAIL drain-batch-us=");
+    Serial.println(batchUs);
+  }
   return true;
 }
 
 void ImuCapture::poll() {
   if (!hardwareOk_) return;
 
-  // availability() costs an I2C int-status read; only poll when the
-  // watermark interrupt fired or as a slow fallback (2 ms) so a missed
-  // interrupt cannot stall capture.
+  // Gate: the watermark interrupt flag, or a 2 ms fallback tick so a
+  // missed interrupt cannot stall capture. Deciding whether to drain is
+  // free (INT1 level = GPIO read) — no I2C is spent on the decision.
   uint32_t nowMs = millis();
   if (!watermarkFired && pendingInBatch_ == 0 &&
       uint32_t(nowMs - lastPollMs_) < 2) {
@@ -135,35 +289,56 @@ void ImuCapture::poll() {
   watermarkFired = false;
   lastPollMs_ = nowMs;
 
-  // Bulk drain: keep loading and popping watermark batches until the
-  // FIFO reports none (or the per-pass bound is hit). Taking ONE batch
-  // per pass made throughput follow loop-pass latency: the bench
-  // measured ~280 samples/s = one 8-sample batch per ~28.6 ms pass,
-  // while 1600 Hz paired needs a batch every 5 ms (5.7x short).
+  // Bulk drain: keep loading and popping drain batches until the FIFO is
+  // below the watermark (or the per-pass bound is hit). Taking ONE batch
+  // per pass made throughput follow loop-pass latency (bench: ~280
+  // samples/s), and the library available() gate cost three register
+  // reads — six I2C transactions, ~9.8 ms — per batch, both far over the
+  // batch budget at 1600 Hz paired. The fast path loads a batch with ONE
+  // register read (2 transactions) while INT1 is high; available() stays
+  // as the fallback when the pin gate was not verified at boot.
   for (int batches = 0; batches < kMaxBatchesPerPass; batches++) {
     if (pendingInBatch_ == 0) {
-      // Loads a fresh FIFO batch (up to 8 sample pairs) when data is
-      // available; returns 0 otherwise (FIFO caught up / below the
-      // watermark), which ends the drain for this pass. After this call
-      // the accel and gyro sample counters are equal, so popping pairs
-      // keeps them index-aligned.
-      int batch = imu.accelerationAvailable();
-      if (batch <= 0) break;
+      int batch = 0;
+      if (pinGateOk_ && imu.watermarkLevel()) {
+        // INT1 high => the non-latched FWM level guarantees
+        // kDrainBatchPairs pairs are in the FIFO: one register read.
+        batch = imu.loadWatermarkBatch();
+        if (batch <= 0) {
+          // Fast read failed (I2C/parse): fall back to the library gate
+          // so a pin-high batch can never strand in the FIFO.
+          batch = imu.accelerationAvailable();
+        }
+        // INT1 low => FIFO below the watermark: nothing to load.
+      } else if (!pinGateOk_) {
+        batch = imu.accelerationAvailable();
+      }
+      if (batch <= 0) break;  // FIFO caught up: done for this pass
       pendingInBatch_ = batch;
       poppedInBatch_ = 0;
+      batchPairs_ = batch;
       batchDrainMs_ = nowMs;
     }
-    while (pendingInBatch_ > 0) {
-      float ax, ay, az, gx, gy, gz;
-      if (!imu.readAcceleration(ax, ay, az)) break;
-      if (!imu.readGyroscope(gx, gy, gz)) break;
-      float accelG[3] = {ax, ay, az};
-      float gyroDps[3] = {gx, gy, gz};
-      push(accelG, gyroDps, batchDrainMs_);
-      poppedInBatch_++;
-      pendingInBatch_--;
-    }
+    popPendingBatch();
     if (pendingInBatch_ > 0) break;  // mid-batch read failure: retry next pass
+  }
+}
+
+void ImuCapture::popPendingBatch() {
+  while (pendingInBatch_ > 0) {
+    float accelG[3];
+    float gyroDps[3];
+    bool ok;
+    if (imu.hasFastBatch()) {
+      ok = imu.popFastPair(accelG, gyroDps);
+    } else {
+      ok = imu.readAcceleration(accelG[0], accelG[1], accelG[2]) &&
+           imu.readGyroscope(gyroDps[0], gyroDps[1], gyroDps[2]);
+    }
+    if (!ok) break;
+    push(accelG, gyroDps, batchDrainMs_);
+    poppedInBatch_++;
+    pendingInBatch_--;
   }
 }
 
@@ -172,7 +347,9 @@ void ImuCapture::push(const float accelG[3], const float gyroDps[3],
   // Timestamps: samples in a FIFO batch arrive at the paired ODR; anchor
   // the newest sample at drain time and space the rest by one sample period
   // (1000/1600 ms = 0.625 ms, expressed as (n*5)/8 ms integer math).
-  uint32_t behind = uint32_t(kFifoBatchSize - 1 - poppedInBatch_);
+  // batchPairs_ is the ACTUAL batch size (drain batches are
+  // kDrainBatchPairs, library fallback batches are <= kFifoBatchSize).
+  uint32_t behind = uint32_t(batchPairs_ - 1 - poppedInBatch_);
   uint32_t elapsed = uint32_t(nowMs - sessionStartMs_);
   uint32_t spacing = (behind * 5u) / 8u;
   uint32_t tMs = elapsed > spacing ? elapsed - spacing : 0;
