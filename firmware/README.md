@@ -99,9 +99,11 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE hooks tmr=… apsrslt=… aps=…` →
+`PROBE twim=… id=…` →
 `PROBE wait pinseen=… why=…` → `PROBE regs` →
 `SELF_CHECK_OK|FAIL drain-batch-us=… keepup=… tries=… samples=…
 aps=… read=… ext=… tdata=… tcfg=… tdelay=… tint=… tlen=… us96=…
+pfix=… pfall=…
 pinseen=… pinlvl=… why=…
 wmreg=… mapreg=… ioreg=… twi=…` — **one gate, one verdict** (round 7):
 OK/FAIL tracks only whether a fast load ever succeeded — exactly what
@@ -111,8 +113,12 @@ OK/FAIL tracks only whether a fast load ever succeeded — exactly what
 `read`/`ext` split it into I2C-read vs extract phases and
 `tdata`/`tcfg`/`tdelay` name the two I2C transactions + the driver's
 APS delay inside that read (they sum to `read`); `tint`/`tlen` time the
-fallback gate's small reads as a fixed-cost baseline; `aps` is the
-PWR_CONF.ADV_POWER_SAVE read-back (0 after the probe-time disable);
+fallback gate's small reads as a fixed-cost baseline; `aps` is a raw
+1-byte PWR_CONF.ADV_POWER_SAVE read — TRUE hardware bit0 (0/1,
+255 = unreadable; the bmi2_*_adv_power_save calls are out of the
+runtime path since round 9) with `apsrslt` = 0 ok / 1 read failed;
+`pfix=on|off` says the TWIM EasyDMA burst path passed its chip-id
+validation and `pfall=` counts burst attempts that fell back to stock;
 `us96` is a timed 96-byte twin read — so the
 last line seen always
 pinpoints the step a probe fault would have hit, and heartbeat #1 is
@@ -157,7 +163,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, eight rounds):**
+- **Drain (bulk path — gap report P0-3 fix, nine rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -449,6 +455,76 @@ watermark between drains).
   heartbeat #1 visible unconditionally, then `PROBE hooks tmr=ok
   apsrslt=0 aps=0`, then `SELF_CHECK_… aps=0 tdelay≈2 tdata/tcfg/
   tint/tlen named …` — pending bench (not hardware-verified).**
+  9. **Round 9 (aps calls removed at source + TWIM EasyDMA tdata fix):**
+     Parent hardware bisect: round 6 (45e6b8da) booted, round 8
+     (7f6f23f1) died, **round 8 with ONLY the two aps calls neutered
+     booted (`PROBE hooks tmr=ok apsrslt=42 aps=43`)** —
+     `installTransactionTimers` exonerated,
+     `bmi2_set/get_adv_power_save` implicated. Living timing table
+     from that build: `drain-batch-us=10537 keepup=slow tdata=9163
+     tcfg=226 tdelay=939 tint=723 tlen=3821 us96=3827
+     twi=6680000`.
+     - **aps root cause (source-level):** audit of both functions —
+       `null_ptr_check` touches only dev/read/write/delay_us (all set
+       by the library), the BMI2_SET/GET_BIT_POS0 macros are
+       integer-only, `get_regs`/`set_regs` are the exact shapes the
+       probe's own read-backs and `bmi2_set_fifo_wm` use successfully,
+       `dev->aps_status` is a valid zero-init global member,
+       `dummy_byte`=0 (the `len+dummy_byte` read is 1 B into
+       `temp_buf[128]`), `intf`/`intf_ptr` set — **no
+       structurally-unsafe field; the dupm/prev_sel/intf-variant
+       candidate does not exist in these functions.** Call-site map:
+       ~30 sites, every one either an APS dance gated on
+       `aps_status==BMI2_ENABLE` (the field is 0 — only
+       sec_init/soft_reset/write_config_file set it, none called by the
+       Arduino library) or a feature/NVM path never executed — **these
+       two functions had NEVER run on this board before round 7; the
+       two contexts tried (pre-heartbeat in begin(), post-heartbeat in
+       the probe) both ran with the FIFO streaming — the one context
+       the surviving boot code never exercises.** Their unique
+       operation is a PWR_CONF (0x7C) read-modify-WRITE no other code
+       performs here (runtime writes: FIFO_WTM=0x46, FIFO_CONFIG=0x48,
+       INT1_IO_CTRL=0x53, INT_MAP_DATA=0x58, CMD=0x7E — none 0x7C);
+       a register value cannot HardFault the MCU and the software
+       paths are proven shapes — **the mechanism is not statically
+       resolvable.** Resolution: **both functions are OUT of the
+       runtime path entirely**; `aps=` now comes from
+       `readApsHardware()` — a raw 1-byte PWR_CONF read (the one I2C
+       op proven everywhere) — TRUE by construction (0/1/255),
+       `apsrslt` reports its status. **No PWR_CONF write this round:**
+       if bit0 reads 1, APS is documented-as-accepted (the allowed
+       option) and `tdelay=` shows its cost; a disable attempt needs
+       its own evidence-based round — the next hypothesis is the
+       pre-streaming context (the surviving boot dance ran before
+       `setContinuousMode`). The `dev->aps_status` driver field is
+       left untouched so delay behavior cannot regress.
+     - **tdata root cause + fix:** `tcfg=226 µs` for 2 B proves K400;
+       `tdata=9163 µs` for 192 B vs wire ≈4.4 ms leaves ~4.8 ms of
+       transport overhead that GROWS with length (96 B→3827 µs,
+       192 B→9163 µs = 2.4× for 2× bytes → bigger batches cannot win;
+       384 B would be worse). The stock path services the legacy-TWI
+       byte loop through the mbed/nrfx machinery (per-byte event
+       handling + waits that BLE radio windows can stall mid-transfer)
+       — small reads (226 µs) rarely overlap a radio window, multi-ms
+       reads almost always do. Fix: **TWIM EasyDMA burst read** —
+       TWI1/TWIM1 share base 0x40004000 (ENABLE 5=TWI / 6=TWIM; PSEL
+       + FREQUENCY are the same registers in both maps, so pins and
+       K400 survive the switch), the payload moves in hardware with the
+       CPU free (LASTTX_STARTRX + LASTRX_STOP shortcuts, one
+       EVENTS_STOPPED at the end), NVIC IRQ4 disabled for the bounded
+       transfer, timeout → TASKS_STOP → teardown on every path → stock
+       fallback. Gated by a **chip-id validation** (`PROBE twim=on
+       id=24`) before it ever sees FIFO data; payloads ≥64 B ride it
+       after that (`pfix=on|off`, `pfall=` counts fallbacks).
+       Target: tdata ≈4.4–5 ms → drain-batch ≈5.5–6.5 ms → sustained
+       ≥1600/s with margin.
+  **Expected after round 9: boot + heartbeat #1 unconditionally;
+  `PROBE hooks tmr=ok apsrslt=0 aps=<0|1>` (TRUE hardware bit0 — if 1,
+  APS is documented-as-accepted), `PROBE twim=on id=24`,
+  `SELF_CHECK_… pfix=on pfall=0 tdata≈4500–5500 (was 9163)
+  drain-batch-us≈5500–6500 keepup=ok` → `rate` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0 at rest, `dropped` stable — pending bench (not
+  hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
