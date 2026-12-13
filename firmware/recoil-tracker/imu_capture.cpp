@@ -45,12 +45,109 @@ uint32_t gTxnFifoDataUs = 0;  // BMI2_FIFO_DATA_ADDR read (192 B batch)
 uint32_t gTxnCfgReadUs = 0;   // other register reads (FIFO_CONFIG 2 B)
 uint32_t gTxnDelayUs = 0;     // driver delay inside the load (APS wait)
 
+// ---------------------------------------------------------------------------
+// Round 9: TWIM EasyDMA burst read — the tdata fix.
+//
+// Round-8 timing table: tcfg=226 us for 2 B (bus is K400 for small reads)
+// but tdata=9163 us for 192 B where wire time is ~4.4 ms — ~4.8 ms of
+// transport overhead that GROWS with length (96 B -> 3827 us, 192 B ->
+// 9163 us: 2.4x for 2x bytes, so batch-size changes cannot win). The stock
+// path services the legacy-TWI byte loop through the mbed/nrfx machinery
+// (per-byte event handling + waits that BLE radio events can stall mid-
+// transfer — the CPU-masked windows add ~ms to any multi-ms read while
+// 226 us small reads rarely overlap one). TWIM EasyDMA moves the payload in
+// hardware with the CPU free (one EVENTS_STOPPED at the end), targeting
+// ~4.4-5 ms.
+//
+// The block is mode-shared: TWI1 and TWIM1 are the same base (0x40004000)
+// selected by ENABLE (5=TWI, 6=TWIM), and PSEL.SCL/SDA + FREQUENCY are the
+// same registers at the same offsets in both maps (0x508/0x50C/0x524), so
+// the pin routing and the K400 clock survive the switch. NVIC IRQ4 (the
+// shared SPIM1/SPIS1/TWIM1/TWIS1/SPI1/TWI1 line) is disabled for the
+// bounded transfer so no stale ISR runs mid-switch; events are cleared
+// before re-enabling. Every exit path restores ENABLE=5 (mbed's TWI mode)
+// and SHORTS=0. Timeout → TASKS_STOP → bounded wait → false; the caller
+// falls back to the stock read (degraded field, never death).
+//
+// Safety gate (fault-before-heartbeat rule): only called from the probe's
+// chip-id validation and — after that passes — from timedBmi2Read for
+// payloads >= kTwimMinBytes; both run strictly after heartbeat #1 (probe /
+// fast-path loads), begin() is untouched, and any failure degrades to the
+// stock path.
+constexpr uint32_t kTwimMinBytes = 64;
+constexpr uint32_t kTwimTimeoutSlackUs = 10000;
+bool gTwimOk = false;          // chip-id validated by the probe
+uint32_t gTwimFallbacks = 0;   // burst attempts that fell back to stock
+
+bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len) {
+  if (buf == nullptr || len == 0 || len > 255) return false;
+  NRF_TWIM_Type* twim = NRF_TWIM1;
+  NVIC_DisableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
+  twim->EVENTS_STOPPED = 0;
+  twim->EVENTS_ERROR = 0;
+  twim->EVENTS_LASTTX = 0;
+  twim->EVENTS_LASTRX = 0;
+  twim->EVENTS_SUSPENDED = 0;
+  twim->EVENTS_RXSTARTED = 0;
+  twim->EVENTS_TXSTARTED = 0;
+  twim->ENABLE = 6;  // TWIM (EasyDMA) — same pins/frequency registers
+  twim->ADDRESS = BMI2_I2C_PRIM_ADDR;  // 7-bit primary address (0x68)
+  // After the 1-byte register address: auto-start RX; after the last RX
+  // byte: auto-STOP. Both are hardware shortcuts — no CPU per byte.
+  twim->SHORTS = TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk;
+  uint8_t regAddr = reg;
+  twim->TXD.PTR = (uint32_t)&regAddr;
+  twim->TXD.MAXCNT = 1;
+  twim->TXD.LIST = 0;
+  twim->RXD.PTR = (uint32_t)buf;
+  twim->RXD.MAXCNT = len;
+  twim->RXD.LIST = 0;
+  twim->TASKS_STARTTX = 1;
+  const uint32_t timeout = len * 60u + kTwimTimeoutSlackUs;
+  const uint32_t t0 = micros();
+  bool ok = false;
+  for (;;) {
+    if (twim->EVENTS_STOPPED) {
+      ok = (twim->EVENTS_ERROR == 0) && (twim->RXD.AMOUNT == len);
+      break;
+    }
+    if (twim->EVENTS_ERROR) break;
+    if (uint32_t(micros() - t0) > timeout) break;
+  }
+  if (!ok) {
+    // Bounded recovery: force STOP and wait briefly for the bus release.
+    twim->TASKS_STOP = 1;
+    const uint32_t t1 = micros();
+    while (!twim->EVENTS_STOPPED && uint32_t(micros() - t1) < 2000) {}
+  }
+  // Teardown on EVERY path: back to mbed's TWI mode, no stale shortcuts or
+  // events left for the next stock transfer.
+  twim->SHORTS = 0;
+  twim->ENABLE = 5;  // TWI — the mode mbed's driver runs in
+  twim->EVENTS_STOPPED = 0;
+  twim->EVENTS_ERROR = 0;
+  twim->EVENTS_LASTTX = 0;
+  twim->EVENTS_LASTRX = 0;
+  twim->EVENTS_SUSPENDED = 0;
+  twim->EVENTS_RXSTARTED = 0;
+  twim->EVENTS_TXSTARTED = 0;
+  NVIC_EnableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
+  return ok;
+}
+
 int8_t timedBmi2Read(uint8_t reg, uint8_t* data, uint32_t len,
                      void* intf) {
   // Belt (round 8): never call through a null chain — an uncaptured
   // original degrades to a COM error (loads fail → proven fallback
   // path → degraded fields) instead of a HardFault.
   if (gBmi2Read == nullptr) return BMI2_E_COM_FAIL;
+  // Round 9: large FIFO payloads take the validated TWIM EasyDMA path;
+  // any failure falls back to the stock read below (counted, visible as
+  // pfall= in SELF_CHECK). Small reads always stay stock.
+  if (gTwimOk && len >= kTwimMinBytes) {
+    if (twimBurstRead(reg, data, len)) return 0;
+    gTwimFallbacks++;
+  }
   uint32_t t0 = micros();
   int8_t rslt = gBmi2Read(reg, data, len, intf);
   uint32_t dt = micros() - t0;
@@ -98,6 +195,38 @@ bool installTransactionTimers(struct bmi2_dev* dev) {
   dev->read = timedBmi2Read;
   dev->delay_us = timedBmi2Delay;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Round 9: raw PWR_CONF read — the ONLY surviving aps path.
+//
+// Root-cause audit (see README round 9): bmi2_set_adv_power_save /
+// bmi2_get_adv_power_save touch nothing structurally unsafe (null_ptr_check
+// on read/write/delay_us — all set by the library; integer-only BMI2_*
+// macros; get_regs/set_regs shapes proven working elsewhere in this very
+// probe; dev->aps_status is a valid zero-init global member; dummy_byte=0),
+// yet rounds 7 and 8 died with both calls present while build C (calls
+// neutered, everything else identical) booted. Their unique operation is a
+// PWR_CONF (0x7C) read-modify-WRITE that no other code ever performs on
+// this board (grep of every register written at runtime: FIFO_WTM=0x46,
+// FIFO_CONFIG=0x48, INT1_IO_CTRL=0x53, INT_MAP_DATA=0x58, CMD=0x7E — none
+// is 0x7C), so it has never once succeeded here and its failure mode is not
+// statically resolvable. Resolution per plan: BOTH functions are out of the
+// runtime path entirely; aps= comes from this raw 1-BYTE READ — the one I2C
+// op proven everywhere — so the SELF_CHECK value is TRUE by construction.
+// NO PWR_CONF write this round (if bit0 reads 1, APS is documented-as-
+// accepted; a disable attempt needs its own evidence-based round).
+// Returns the raw PWR_CONF byte, or 0xFF when the read fails.
+uint8_t readApsHardware(struct bmi2_dev* dev) {
+  if (dev == nullptr || dev->read == nullptr) return 0xFF;
+  uint8_t v = 0xFF;
+  if (dev->read(BMI2_PWR_CONF_ADDR, &v, 1, dev->intf_ptr) != 0) return 0xFF;
+  // Mirror the driver's post-read APS delay (get_regs does this) so the
+  // following transaction stays legal whatever the field/hardware state.
+  if (dev->delay_us != nullptr) {
+    dev->delay_us(dev->aps_status == BMI2_ENABLE ? 450 : 2, dev->intf_ptr);
+  }
+  return v;
 }
 
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
@@ -470,33 +599,41 @@ void ImuCapture::runDrainProbe() {
   // the last line seen on the bench identifies the faulting step
   // (hardware bisect without reflashing different builds).
   Serial.println("PROBE start");
-  // Round 8: ALL round-7 instrumentation hooks live HERE — strictly
-  // AFTER heartbeat #1 (the sketch only calls this function on
+  // Rounds 8/9: ALL instrumentation hooks live HERE — strictly AFTER
+  // heartbeat #1 (the sketch only calls this function on
   // heartbeatCount==1), so setup(), advertising, and heartbeat #1 can
-  // never be held hostage by them. The round-7 build proved the cost of
-  // installing them in begin(): dead board before the first serial line.
-  // Both hooks degrade instead of dying: an APS failure is ignored (the
-  // 450 us driver delay stays and tdelay= names it), and the wrapper
-  // install either fully succeeds or leaves the stock pointers in place
-  // (tmr=off, tdata/tcfg/tdelay read 0). This phase line prints AFTER
-  // the hooks, so a fault inside them leaves "PROBE start" as the last
-  // line and a fault anywhere later leaves "PROBE hooks …" — one-line
-  // bisect without reflashing.
-  int8_t apsSetRslt = BMI2_E_COM_FAIL;
-  if (imu.dev() != nullptr) {
-    apsSetRslt = bmi2_set_adv_power_save(BMI2_DISABLE, imu.dev());
-  }
+  // never be held hostage by them. Round 9 narrowed the hooks to two
+  // operations with no open questions: the wrapper install (pure stores,
+  // exonerated by build C) and a raw 1-byte PWR_CONF READ (reads are the
+  // one I2C op proven everywhere — the bmi2_*_adv_power_save calls are
+  // OUT of the runtime path entirely, see README round 9). This phase
+  // line prints AFTER the hooks, so a fault inside them leaves
+  // "PROBE start" as the last line — one-line bisect without reflashing.
   bool tmrInstalled = installTransactionTimers(imu.dev());
-  uint8_t aps = 0xFF;  // 0xFF = read-back unavailable (dev missing)
-  if (imu.dev() != nullptr) {
-    bmi2_get_adv_power_save(&aps, imu.dev());
-  }
+  // apsrslt: 0 = raw read ok, 1 = failed. aps: 0/1 = TRUE hardware
+  // PWR_CONF bit0, 255 = unreadable — never a guess.
+  uint8_t apsRaw = readApsHardware(imu.dev());
+  uint8_t aps = (apsRaw == 0xFF) ? 255 : uint8_t(apsRaw & 1u);
+  int apsRslt = (apsRaw == 0xFF) ? 1 : 0;
   Serial.print("PROBE hooks tmr=");
   Serial.print(tmrInstalled ? "ok" : "off");
   Serial.print(" apsrslt=");
-  Serial.print(int(apsSetRslt));  // int cast: int8_t would print as char
+  Serial.print(apsRslt);
   Serial.print(" aps=");
   Serial.println(aps);
+  // Round 9: validate the TWIM EasyDMA burst path on a KNOWN register
+  // before it goes near FIFO data — a mismatch or timeout leaves
+  // gTwimOk=false and every large read stays on the stock path (pfix=off
+  // in SELF_CHECK). delay(50) first: lets the phase lines reach the host
+  // before the newest code runs (round-8 lesson: buffered lines die with
+  // the board). BMI270 CHIP_ID = 0x24.
+  delay(50);
+  uint8_t chipId = 0;
+  gTwimOk = twimBurstRead(BMI2_CHIP_ID_ADDR, &chipId, 1) && chipId == 0x24;
+  Serial.print("PROBE twim=");
+  Serial.print(gTwimOk ? "ok" : "off");
+  Serial.print(" id=");
+  Serial.println(chipId);
   int tries = 0;          // bus-repair attempts (0..1)
   bool measured = false;  // gate: at least one fast load succeeded
   bool pinSeen = false;   // did INT1 ever read high during the waits?
@@ -674,6 +811,13 @@ void ImuCapture::runDrainProbe() {
     Serial.print(tlenUs);
     Serial.print(" us96=");
     Serial.print(us96);
+    // Round 9: TWIM burst path state — pfix=on means the chip-id
+    // validation passed and payloads >= 64 B ride EasyDMA; pfall counts
+    // burst attempts that timed out/errored and fell back to stock.
+    Serial.print(" pfix=");
+    Serial.print(gTwimOk ? "on" : "off");
+    Serial.print(" pfall=");
+    Serial.print(gTwimFallbacks);
     // pin-seen/pin-level/failure-step: pinseen=1+why=0 = gate proved;
     // pinseen=0 = INT1 never rose (mapping/pin/gpio side); pinseen=1 with
     // why=1..3 = pin rose but the load failed at that step.
