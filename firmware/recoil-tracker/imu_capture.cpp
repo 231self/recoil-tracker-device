@@ -46,68 +46,124 @@ uint32_t gTxnCfgReadUs = 0;   // other register reads (FIFO_CONFIG 2 B)
 uint32_t gTxnDelayUs = 0;     // driver delay inside the load (APS wait)
 
 // ---------------------------------------------------------------------------
-// Round 9/10: TWIM EasyDMA burst read — the tdata fix.
+// Rounds 9-11: TWIM EasyDMA burst read — the tdata fix.
 //
-// Round-9 bench: chip-id validation returned id=0 (expected 0x24) and the
-// gate correctly refused (pfix=off, FIFO stayed on the stock path — the
-// degrade-not-die design held). Round 10 adds register-level diagnostics
-// (PROBE twimdbg) and fixes the two ordering/protocol defects they can
-// name:
+// History (full parent hardware bisection):
+//   round 9 (85f763c0): chip-id validation read id=0 (expected 0x24),
+//     gate refused (pfix=off) — degrade-not-die held.
+//   round 10 (37fc6b1f): added evsw/en diagnostics + shape B (stock
+//     stop-between) + configure-while-disabled. Parent flashed four cuts:
+//       build 2  full round 10 (A+B)             DEAD (0 lines, no adv)
+//       build 3  validation call removed         BOOTS (10 lines)
+//       build 4  ENABLE=0 removed (A+B)          DEAD  -> ENABLE=0 innocent
+//       build 5  shape B removed (0+A+val)       BOOTS + money line
+//     Money line (build 5):
+//       PROBE twimdbg en=6 ev0=0 evsw=0 evA=4 amtA=0 toA=1 evB=0
+//                  amtB=0 toB=0 mode=0
+//     Readings: en=6 -> the ENABLE=0-first switch takes; ev0=0/evsw=0 ->
+//     no leftover events, the switch raises none (round-10 hypothesis 1
+//     verified); evA=4 = TXSTARTED only + toA=1 -> shape A STARTS but
+//     LASTTX never fires within the 10 ms bound, and no ERROR bit means
+//     no NACK (the sensor did not reject the address at the ACK level);
+//     and SHAPE B IS THE KILLER: every wait inside B is micros()-bounded,
+//     so the wedge is below the software loops — B's only new operations
+//     vs the surviving build 5 are TASKS_STOP on A's never-stopped
+//     transfer, a SECOND STARTTX and a STARTRX on an already-active TWIM
+//     state machine, and ENABLE=5 mid-transfer at teardown. Ranked:
+//     second-STARTTX-on-active > STARTRX-on-active > STOP-on-stuck; the
+//     aftermath (wedged bus/state machine meeting the next stock I2C, or
+//     the undefined state at the mode switch) is what starves the board.
+//     (The 0-lines-vs-t=5s-probe timing remains a harness-side anomaly —
+//     builds 3/5 prove everything BEFORE the validation runs normally —
+//     documented, not modeled.)
 //
-//   (1) EVENT CLEAR ORDER — round 9 cleared events at ENTRY, then wrote
-//       ENABLE=6. If the TWI->TWIM mode switch itself raises
-//       EVENTS_STOPPED, that event landed AFTER the clear and the wait
-//       loop completed instantly with RXD.AMOUNT=0 → ok=false → id=0.
-//       Fix: configure while DISABLED (ENABLE=0), switch, read ENABLE
-//       back, and clear ALL events AFTER the switch, right before
-//       TASKS_STARTTX. ev0/evsw diagnostics capture both windows.
-//   (2) PROTOCOL SHAPE — the stock path (bmi2_i2c_read: endTransmission()
-//       sends STOP, then requestFrom sends a NEW start) is
-//       START+regaddr+STOP+START+read+STOP. Round 9 assumed a repeated
-//       start (SHORTS LASTTX_STARTRX), which is the standard figure but
-//       was never proven on this board. Round 10 tries the repeated
-//       start first (shape A) and, on any failure, the stock
-//       stop-between shape (shape B: LASTTX_STOP, then STARTRX); the
-//       validated shape is remembered (gTwimShape) so FIFO reads never
-//       pay a failing shape's timeout twice.
+// Round 11 changes:
+//   (1) SHAPE B IS OUT OF THE RUNTIME PATH behind the compile-time flag
+//       below (default false). The code stays in the source, cited to the
+//       bisection above, so the exact killer remains reviewable; it is
+//       unreachable in any build we flash.
+//   (2) Shape A hardening for the LASTTX stall (evA=4): round 10 armed
+//       TXD/RXD/ADDRESS BEFORE the ENABLE 0->6 switch and re-armed only
+//       TXD after it — if the mode switch resets any channel register,
+//       RXD.MAXCNT=0 at STARTTX hangs the sequence exactly as observed
+//       (sequence started, byte never completes, no NACK). Now: capture
+//       PSEL at entry (TWI mode, mbed's working values), rewrite
+//       PSEL+ADDRESS+TXD+RXD inside the DISABLED window, then read all
+//       of it back right after the switch (pscl/psda/addr/rmax = did the
+//       switch wipe config?), then re-arm BOTH TXD and RXD again after
+//       ENABLE=6 immediately before STARTTX (belt and braces — covers
+//       "write-when-disabled ignored" and "switch-resets" alike).
+//   (3) Word-aligned DMA buffers: regAddrWord (uint32_t, low byte = the
+//       register address — little-endian sends it first), chipIdWord in
+//       the probe, and fastData_ (alignas(4)) — EasyDMA pointers are
+//       most robust aligned; an unaligned TXD source that the TWIM cannot
+//       fetch would produce exactly evA=4 (TXSTARTED, byte never on the
+//       wire, no NACK).
+//   (4) New evidence fields: shts (SHORTS readback), tamt (TXD.AMOUNT —
+//       0 = the byte never completed -> address-phase stall; 1 = byte
+//       went out -> event side), errsrc (ANACK/DNACK/OVERRUN), and
+//       evA2/tamt2/slow — a diagnostic-only 100 ms extended window after
+//       the primary timeout (validation calls only): slow=1 means the
+//       transfer eventually completed (merely slow -> next round can
+//       widen the timeout), an unchanged evA2 means truly stuck (-> next
+//       round's stop-between redesign: TWO separate transfers with a
+//       full teardown between phases, isolating the operation that
+//       killed shape B). The extended window never upgrades `ok` — a
+//       >10 ms 1-byte transfer is useless for FIFO throughput anyway.
+//   (5) Teardown clears ERRORSRC (write-1-to-clear) so a stale ANACK can
+//       never poison the next stock transfer's error check.
 //
-// Register map note (parsed from nrf52840.h, both struct views): ENABLE
+// Register-map note (parsed from nrf52840.h, both struct views): ENABLE
 // (0x500), PSEL.SCL/SDA (0x508/0x50C), FREQUENCY (0x524), ADDRESS
 // (0x588), SHORTS (0x200) and the task/STOPPED/ERROR offsets are
-// IDENTICAL between NRF_TWI_Type and NRF_TWIM_Type — the mode switch
-// cannot lose pins, clock or address (round-9's surviving stock path
-// after teardown confirms it). Only RXD/TXD differ (byte regs vs
-// EasyDMA PTR/MAXCNT/AMOUNT/LIST), which is why TXD/RXD are re-armed
-// per phase below.
+// IDENTICAL between NRF_TWI_Type and NRF_TWIM_Type — and build 5 proves
+// the 5->0->6->5 round trip preserves them (stock I2C works after
+// teardown). Only RXD/TXD differ (byte regs vs EasyDMA PTR/MAXCNT/
+// AMOUNT/LIST), which is why TXD/RXD are re-armed per phase.
 //
 // Safety gate (fault-before-heartbeat rule): only called from the probe's
 // chip-id validation and — after that passes — from timedBmi2Read for
 // payloads >= kTwimMinBytes; both run strictly after heartbeat #1, begin()
 // is untouched, every wait is bounded (timeout → STOP → teardown → stock
-// fallback), and NVIC IRQ4 is restored on every path.
+// fallback), the extended window is validation-only and bounded (100 ms),
+// and NVIC IRQ4 is restored on every path.
 constexpr uint32_t kTwimMinBytes = 64;
 constexpr uint32_t kTwimTimeoutSlackUs = 10000;
+constexpr uint32_t kTwimExtWaitUs = 100000;  // diagnostic-only (validation)
+// ROUND 11: shape B is proven toxic on this board (bisection above).
+// Compile-time off: unreachable in every flashed build; kept for review.
+constexpr bool kTwimAllowShapeB = false;
 bool gTwimOk = false;          // chip-id validated by the probe
-uint8_t gTwimShape = 0;        // validated shape: 1=repeated start, 2=stop-between
+uint8_t gTwimShape = 0;        // validated shape: 1=repeated start (2 unreachable)
 uint32_t gTwimFallbacks = 0;   // burst attempts that fell back to stock
 
 // Event-mask bits shared by TwimDiag prints:
 //   1=STOPPED 2=ERROR 4=TXSTARTED 8=RXSTARTED 16=LASTRX 32=LASTTX
 // A missing bit names the broken link, e.g. evA=04 (only TXSTARTED) =>
-// the register address went out but LASTTX_STARTRX never fired; evA=00
-// with toA=1 => STARTTX never ran (ENABLE/SHORTS); amtA=0 with evA=35 =>
-// RX completed but ADDRESS/protocol mismatch.
+// the sequence started but LASTTX never fired; evA2 identical after the
+// extended window => truly stuck (not merely slow).
 struct TwimDiag {
   uint8_t en;       // ENABLE readback after the mode config (expect 6)
   uint8_t ev0;      // event mask at entry, BEFORE any clear (leftover evidence)
   uint8_t evsw;     // event mask right after ENABLE=6, before the clear
-  uint8_t evA;      // event mask after shape A (repeated start)
-  uint16_t amtA;    // RXD.AMOUNT after shape A
-  uint8_t toA;      // shape A timed out
-  uint8_t evB;      // event mask at shape B's failing/last phase (0 = not attempted)
-  uint16_t amtB;    // RXD.AMOUNT at shape B's last phase
-  uint8_t toB;      // shape B's last phase timed out
-  uint8_t mode;     // 0=both shapes failed, 1=repeated start, 2=stop-between
+  uint32_t pscl;    // PSEL.SCL readback after the switch (pins survived?)
+  uint32_t psda;    // PSEL.SDA readback after the switch
+  uint32_t addr;    // ADDRESS readback after the switch (expect 0x68)
+  uint8_t rmax;     // RXD.MAXCNT right after the switch, BEFORE re-arm
+                    // (0 => the mode switch wiped the RX channel)
+  uint32_t shts;    // SHORTS readback (expect LASTTX_STARTRX|LASTRX_STOP)
+  uint8_t evA;      // event mask after shape A's primary wait
+  uint16_t amtA;    // RXD.AMOUNT after the primary wait
+  uint8_t toA;      // primary wait timed out
+  uint16_t tamt;    // TXD.AMOUNT after the primary wait (0 = byte never done)
+  uint32_t errsrc;  // ERRORSRC readback (ANACK=1 DNACK=2 OVERRUN=4)
+  uint8_t evA2;     // event mask after the diagnostic extended window
+  uint16_t tamt2;   // TXD.AMOUNT after the extended window
+  uint8_t slow;     // 1 = completed only inside the extended window
+  uint8_t evB;      // shape B (flag off in all flashed builds => stays 0)
+  uint16_t amtB;
+  uint8_t toB;
+  uint8_t mode;     // 0 = shape A did not validate, 1 = shape A ok
 };
 
 uint8_t twimEventFlags(NRF_TWIM_Type* t) {
@@ -146,9 +202,9 @@ bool twimWaitStopped(NRF_TWIM_Type* t, uint32_t timeoutUs, uint8_t* flags,
   return t->EVENTS_STOPPED && !t->EVENTS_ERROR;
 }
 
-// shapePref: 0 = try A then B (validation), 1 = A only, 2 = B only.
-// diag may be nullptr (FIFO-path calls); it is always fully written on
-// return when non-null.
+// shapePref: 0 = shape A + diagnostics (validation), 1 = A only.
+// diag may be nullptr (FIFO-path calls) — the extended diagnostic window
+// runs ONLY when the caller passes a diag (i.e. the probe validation).
 bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
                    TwimDiag* diag, uint8_t shapePref) {
   TwimDiag local;
@@ -158,67 +214,104 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
   if (buf == nullptr || len == 0 || len > 255) return false;
 
   NRF_TWIM_Type* twim = NRF_TWIM1;
-  uint8_t regAddr = reg;
+  // Word-aligned DMA source for the register address (round 11): the
+  // little-endian first byte is `reg`, and aligned pointers remove the
+  // EasyDMA-alignment question from the stall list.
+  uint32_t regAddrWord = reg;
   NVIC_DisableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
-  diag->ev0 = twimEventFlags(twim);  // leftovers from the TWI-mode history
+  diag->ev0 = twimEventFlags(twim);          // leftovers from TWI-mode history
+  const uint32_t pscl0 = twim->PSEL.SCL;     // mbed's working pin config
+  const uint32_t psda0 = twim->PSEL.SDA;
 
-  // RM-safe ordering (round 10): configure while DISABLED, then switch
-  // mode, read ENABLE back, then clear events AFTER the switch — a
-  // switch-raised EVENTS_STOPPED must not be able to abort the transfer
-  // before it starts (round 9 cleared before the switch: hypothesis (1)).
+  // Configure while DISABLED, switch, then READ EVERYTHING BACK — the
+  // readbacks (pscl/psda/addr/rmax) directly answer "did the mode switch
+  // wipe config?" for the bench.
   twim->ENABLE = 0;
-  twim->ADDRESS = BMI2_I2C_PRIM_ADDR;  // 7-bit (0x68), same offset both views
-  twim->TXD.PTR = (uint32_t)&regAddr;
+  twim->PSEL.SCL = pscl0;                    // restore (no-op if intact)
+  twim->PSEL.SDA = psda0;
+  twim->ADDRESS = BMI2_I2C_PRIM_ADDR;        // 7-bit (0x68), shared offset
+  twim->TXD.PTR = (uint32_t)&regAddrWord;
   twim->TXD.MAXCNT = 1;
   twim->TXD.LIST = 0;
   twim->RXD.PTR = (uint32_t)buf;
   twim->RXD.MAXCNT = len;
   twim->RXD.LIST = 0;
-  twim->ENABLE = 6;  // TWIM (EasyDMA)
+  twim->ENABLE = 6;                          // TWIM (EasyDMA)
   diag->en = uint8_t(twim->ENABLE & 0x0Fu);
-  diag->evsw = twimEventFlags(twim);  // did the switch itself raise events?
-  twimClearEvents(twim);              // ← the ordering fix
+  diag->evsw = twimEventFlags(twim);         // did the switch raise events?
+  diag->pscl = twim->PSEL.SCL;
+  diag->psda = twim->PSEL.SDA;
+  diag->addr = twim->ADDRESS;
+  diag->rmax = uint8_t(twim->RXD.MAXCNT & 0xFFu);  // BEFORE any re-arm
+  twimClearEvents(twim);                     // after the switch (round 10 fix)
 
   const uint32_t timeout = len * 60u + kTwimTimeoutSlackUs;
   bool ok = false;
 
-  // Shape A: repeated start (register write, Sr, read) — round 9's shape.
+  // Shape A: repeated start (register write, Sr, read).
   if (shapePref == 0 || shapePref == 1) {
     twim->SHORTS =
         TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk;
-    twim->TXD.PTR = (uint32_t)&regAddr;  // re-arm (AMOUNT resets per transfer)
+    diag->shts = twim->SHORTS;               // verify the write landed
+    // Re-arm BOTH channels AFTER the switch, immediately before STARTTX
+    // (round 11, hypothesis ii): covers "write-when-disabled ignored" and
+    // "switch-resets-channel" alike.
+    twim->TXD.PTR = (uint32_t)&regAddrWord;
     twim->TXD.MAXCNT = 1;
+    twim->RXD.PTR = (uint32_t)buf;
+    twim->RXD.MAXCNT = len;
     twim->TASKS_STARTTX = 1;
     uint8_t to = 0;
     ok = twimWaitStopped(twim, timeout, &diag->evA, &diag->amtA, &to);
     diag->toA = to;
     ok = ok && diag->amtA == len;
-    if (ok) diag->mode = 1;
+    // Post-mortem evidence (register reads are harmless on a live or
+    // stuck TWIM).
+    diag->tamt = twim->TXD.AMOUNT;
+    diag->errsrc = twim->ERRORSRC;
+    if (ok) {
+      diag->mode = 1;
+    } else if (diag != &local) {
+      // Diagnostic extended window — VALIDATION ONLY (FIFO-path calls
+      // pass diag=nullptr and stay single-timeout bounded): does the
+      // transfer EVER complete after the primary timeout? Observational
+      // only — never upgrades `ok`.
+      uint8_t to2 = 0;
+      uint16_t amt2 = 0;
+      uint8_t ev2 = 0;
+      const bool done2 =
+          twimWaitStopped(twim, kTwimExtWaitUs, &ev2, &amt2, &to2);
+      diag->evA2 = ev2;
+      diag->tamt2 = twim->TXD.AMOUNT;
+      diag->slow = (done2 && amt2 == len) ? 1 : 0;
+    }
   }
 
-  // Shape B: STOP between the register write and the read — the exact
-  // stock sequence (bmi2_i2c_read: endTransmission(true) → STOP, then
-  // requestFrom → new START). Runs only when A failed or was skipped.
-  if (!ok && (shapePref == 0 || shapePref == 2)) {
-    // Release any bus state shape A left behind (bounded).
+  // Shape B — PROVEN TOXIC ON THIS BOARD (round-11 bisection: builds 2/4
+  // dead, 3/5 alive; every wait inside B is bounded, so the wedge is in
+  // B's state operations — STOP on A's never-stopped transfer, a second
+  // STARTTX/STARTRX on an active TWIM, ENABLE=5 mid-transfer). Kept only
+  // behind this compile-time flag for review; unreachable in flashed
+  // builds. If a stop-between shape is ever needed, the evidence-backed
+  // design is TWO separate transfers with a FULL teardown between phases
+  // (never touching an active state machine).
+  if (kTwimAllowShapeB && !ok && (shapePref == 0 || shapePref == 2)) {
     twim->TASKS_STOP = 1;
     uint8_t f = 0;
     uint16_t a = 0;
     uint8_t to = 0;
     twimWaitStopped(twim, 2000, &f, &a, &to);
     twimClearEvents(twim);
-    // B1: register address + STOP.
     twim->SHORTS = TWIM_SHORTS_LASTTX_STOP_Msk;
-    twim->TXD.PTR = (uint32_t)&regAddr;
+    twim->TXD.PTR = (uint32_t)&regAddrWord;
     twim->TXD.MAXCNT = 1;
     twim->TASKS_STARTTX = 1;
     bool b1 = twimWaitStopped(twim, timeout, &diag->evB, &diag->amtB,
                               &diag->toB);
     if (b1) {
-      // B2: fresh START + read + STOP.
       twimClearEvents(twim);
       twim->SHORTS = TWIM_SHORTS_LASTRX_STOP_Msk;
-      twim->RXD.PTR = (uint32_t)buf;  // re-arm
+      twim->RXD.PTR = (uint32_t)buf;
       twim->RXD.MAXCNT = len;
       twim->TASKS_STARTRX = 1;
       b1 = twimWaitStopped(twim, timeout, &diag->evB, &diag->amtB,
@@ -230,11 +323,14 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
     }
   }
 
-  // Teardown on EVERY path — proven by round 9: the stock path kept
-  // working after this sequence (drain=411/0/0, tdata normal).
+  // Teardown on EVERY path — proven by rounds 9-10 build 5: the stock
+  // path keeps working after this sequence (drain=411/0/0, tdata normal).
   twim->SHORTS = 0;
   twim->ENABLE = 5;  // TWI — the mode mbed's driver runs in
   twimClearEvents(twim);
+  twim->ERRORSRC = twim->ERRORSRC;  // write-1-to-clear: a stale ANACK from
+                                    // my phase must not poison the next
+                                    // stock transfer's error check
   NVIC_EnableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
   return ok;
 }
@@ -564,9 +660,12 @@ class TrackerImu : public BoschSensorClass {
   bool int1GpioReady_ = false;
   // Fast-batch buffers (single capture instance, loop context only).
   // fastData_ holds one FIFO read plus a 6-byte tail for the extractor
-  // boundary (see loadWatermarkBatch phase 2).
+  // boundary (see loadWatermarkBatch phase 2). alignas(4) (round 11):
+  // this is also the TWIM EasyDMA RXD destination once the burst path
+  // validates — an aligned buffer removes the DMA-alignment question
+  // from the LASTTX-stall list.
   bmi2_fifo_frame fastFrame_{};
-  uint8_t fastData_[kFifoReadBytes + 6]{};
+  alignas(4) uint8_t fastData_[kFifoReadBytes + 6]{};
   bmi2_sens_axes_data fastAccel_[ImuCapture::kDrainBatchPairs];
   bmi2_sens_axes_data fastGyro_[ImuCapture::kDrainBatchPairs];
   uint16_t fastRemaining_ = 0;
@@ -734,40 +833,70 @@ void ImuCapture::runDrainProbe() {
   // before the newest code runs (round-8 lesson: buffered lines die with
   // the board). BMI270 CHIP_ID = 0x24.
   delay(50);
-  uint8_t chipId = 0;
+  // Word-aligned DMA target (round 11 — EasyDMA alignment removed from
+  // the stall list); low byte holds the chip id.
+  uint32_t chipIdWord = 0;
   TwimDiag twimDiag;
-  // shapePref=0: try repeated-start (A), then the stock stop-between
-  // shape (B) — whichever validates is remembered for FIFO reads.
-  gTwimOk = twimBurstRead(BMI2_CHIP_ID_ADDR, &chipId, 1, &twimDiag, 0) &&
-            chipId == 0x24;
+  // shapePref=0: shape A (repeated start) + the diagnostic evidence;
+  // shape B is compile-time removed (round-11 bisection: it killed the
+  // board), so mode can only be 0 (failed) or 1 (A validated).
+  gTwimOk = twimBurstRead(BMI2_CHIP_ID_ADDR, (uint8_t*)&chipIdWord, 1,
+                          &twimDiag, 0) &&
+            (chipIdWord & 0xFFu) == 0x24;
   gTwimShape = gTwimOk ? twimDiag.mode : 0;
   Serial.print("PROBE twim=");
   Serial.print(gTwimOk ? "ok" : "off");
   Serial.print(" id=");
-  Serial.println(chipId);
-  // Round 10: register-level evidence printed AFTER the attempt — the
-  // mask bits name the broken link (1=STOPPED 2=ERROR 4=TXSTARTED
-  // 8=RXSTARTED 16=LASTRX 32=LASTTX):
-  //   en!=6        → the ENABLE 5→6 switch did not take (hypothesis 2)
-  //   evsw has bit1 → the mode switch itself raised STOPPED (round 9
-  //                   cleared events BEFORE the switch → instant false
-  //                   completion → id=0; hypothesis 1, now fixed)
-  //   evA=04, toA=1 → STARTTX ran but LASTTX_STARTRX never fired
-  //   evA=35, amtA=0 → RX ran but returned nothing (ADDRESS/protocol)
-  //   mode=2        → repeated start NACKed, stop-between worked
-  //                   (protocol shape, hypothesis 3)
+  Serial.println(uint8_t(chipIdWord));
+  // Round 10/11: register-level evidence printed AFTER the attempt —
+  // the values name the broken link:
+  //   en!=6        → the ENABLE 0→6 switch did not take
+  //   evsw bit1    → the mode switch itself raised STOPPED
+  //   pscl/psda/addr/rmax wrong → the switch wiped that config
+  //                   (rmax is read BEFORE the re-arm: 0 = RX channel
+  //                   wiped → hypothesis ii confirmed)
+  //   evA=04, toA=1, tamt=0 → sequence started but the TX byte never
+  //                   completed (address-phase stall / unaligned DMA
+  //                   source / missing RXD pre-arm)
+  //   evA=04, toA=1, tamt=1 → byte went out but LASTTX event didn't
+  //                   fire (event side)
+  //   errsrc bit0/1 → ANACK/DNACK (sensor rejected despite no ERROR bit)
+  //   evA2 unchanged after the +100 ms window → truly stuck (sensor/
+  //                   protocol → next round: two transfers with full
+  //                   teardown between phases); slow=1 → it eventually
+  //                   completed (merely slow)
   Serial.print("PROBE twimdbg en=");
   Serial.print(twimDiag.en);
   Serial.print(" ev0=");
   Serial.print(twimDiag.ev0, HEX);
   Serial.print(" evsw=");
   Serial.print(twimDiag.evsw, HEX);
+  Serial.print(" pscl=");
+  Serial.print(twimDiag.pscl, HEX);
+  Serial.print(" psda=");
+  Serial.print(twimDiag.psda, HEX);
+  Serial.print(" addr=");
+  Serial.print(twimDiag.addr, HEX);
+  Serial.print(" rmax=");
+  Serial.print(twimDiag.rmax);
+  Serial.print(" shts=");
+  Serial.print(twimDiag.shts, HEX);
   Serial.print(" evA=");
   Serial.print(twimDiag.evA, HEX);
   Serial.print(" amtA=");
   Serial.print(twimDiag.amtA);
   Serial.print(" toA=");
   Serial.print(twimDiag.toA);
+  Serial.print(" tamt=");
+  Serial.print(twimDiag.tamt);
+  Serial.print(" errsrc=");
+  Serial.print(twimDiag.errsrc, HEX);
+  Serial.print(" evA2=");
+  Serial.print(twimDiag.evA2, HEX);
+  Serial.print(" tamt2=");
+  Serial.print(twimDiag.tamt2);
+  Serial.print(" slow=");
+  Serial.print(twimDiag.slow);
   Serial.print(" evB=");
   Serial.print(twimDiag.evB, HEX);
   Serial.print(" amtB=");
