@@ -6,6 +6,12 @@
 #include <Arduino.h>
 #include <Wire.h>
 
+// pinDefinitions.h (USE_ARDUINO_PINOUT): full PinDescription so the
+// round-12 PROBE i2cmap can print the VARIANT's authoritative PinName
+// for the Wire1 pins (g_APinDescription[PIN_WIRE_SDA1/SCL1].name) —
+// measured evidence, not a hardcoded assertion.
+#include "pinDefinitions.h"
+
 #include <Arduino_BMI270_BMM150.h>
 #include <math.h>
 
@@ -46,92 +52,75 @@ uint32_t gTxnCfgReadUs = 0;   // other register reads (FIFO_CONFIG 2 B)
 uint32_t gTxnDelayUs = 0;     // driver delay inside the load (APS wait)
 
 // ---------------------------------------------------------------------------
-// Rounds 9-11: TWIM EasyDMA burst read — the tdata fix.
+// Rounds 9-12: TWIM EasyDMA burst read — the tdata fix.
 //
-// History (full parent hardware bisection):
-//   round 9 (85f763c0): chip-id validation read id=0 (expected 0x24),
-//     gate refused (pfix=off) — degrade-not-die held.
-//   round 10 (37fc6b1f): added evsw/en diagnostics + shape B (stock
-//     stop-between) + configure-while-disabled. Parent flashed four cuts:
-//       build 2  full round 10 (A+B)             DEAD (0 lines, no adv)
-//       build 3  validation call removed         BOOTS (10 lines)
-//       build 4  ENABLE=0 removed (A+B)          DEAD  -> ENABLE=0 innocent
-//       build 5  shape B removed (0+A+val)       BOOTS + money line
-//     Money line (build 5):
-//       PROBE twimdbg en=6 ev0=0 evsw=0 evA=4 amtA=0 toA=1 evB=0
-//                  amtB=0 toB=0 mode=0
-//     Readings: en=6 -> the ENABLE=0-first switch takes; ev0=0/evsw=0 ->
-//     no leftover events, the switch raises none (round-10 hypothesis 1
-//     verified); evA=4 = TXSTARTED only + toA=1 -> shape A STARTS but
-//     LASTTX never fires within the 10 ms bound, and no ERROR bit means
-//     no NACK (the sensor did not reject the address at the ACK level);
-//     and SHAPE B IS THE KILLER: every wait inside B is micros()-bounded,
-//     so the wedge is below the software loops — B's only new operations
-//     vs the surviving build 5 are TASKS_STOP on A's never-stopped
-//     transfer, a SECOND STARTTX and a STARTRX on an already-active TWIM
-//     state machine, and ENABLE=5 mid-transfer at teardown. Ranked:
-//     second-STARTTX-on-active > STARTRX-on-active > STOP-on-stuck; the
-//     aftermath (wedged bus/state machine meeting the next stock I2C, or
-//     the undefined state at the mode switch) is what starves the board.
-//     (The 0-lines-vs-t=5s-probe timing remains a harness-side anomaly —
-//     builds 3/5 prove everything BEFORE the validation runs normally —
-//     documented, not modeled.)
+// ROUND 12 — INSTANCE IDENTIFICATION (the whole saga's root cause):
+// the round-11 money line read `pscl=FFFFFFFF psda=FFFFFFFF` on the
+// block this code drove — PSEL reset/Disconnected (bit31=1 per
+// nrf52840_bitfields.h: CONNECT_Disconnected=1) = the pins were NEVER
+// configured there, while stock I2C works. Evidence that the wire lives
+// on TWI0 (0x40003000), not TWI1 (0x40004000):
+//   (1) TWI1.PSEL.SCL/SDA = 0xFFFFFFFF (never touched) — mbed's nrfx_twi
+//       writes PSEL at init, so mbed's Wire1 is NOT bound to TWI1;
+//   (2) TWI0.FREQUENCY (0x40003524) reads K400 and the only code that
+//       can write K400 there is the Wire1.setClock path (our direct
+//       write always targeted 0x40004524 = TWI1) — round-6's reading of
+//       i2c_frequency as "cache-only" was wrong; the bus timing (192 B
+//       in 5083 µs, far too fast for 100 kHz) independently proves the
+//       wire is NOT at the nrfx init default;
+//   (3) the variant binds Wire1 to P0.14/P0.15 (pins_arduino.h
+//       PIN_WIRE_SDA1=30/SCL1=31 -> g_APinDescription[30]=P0_14
+//       "SDA2", [31]=P0_15 "SCL2"; PinNames.h: I2C_SDA1 = p14) — the
+//       instance assignment is mbed's runtime pinmap (pin_instance_i2c),
+//       and rounds 9-11 proved by PSEL which instance it picked.
+// So rounds 9-11 configured/transferred on a PINLESS, UNUSED block:
+// that is why id=0, evA=4/toA=1/tamt=0 (TXSTARTED fires in the
+// peripheral's state machine, nothing drives SCL/SDA, LASTTX never
+// comes, no NACK because there is no bus) — all of it. The round-10
+// shape-B board-kill correlation (builds 2/4 dead vs 3/5 alive) ran on
+// that same pinless block, so its exact mechanism remains unproven from
+// source (every op was base-relative and IRQ4 is unused by the stock
+// path); shape B stays compile-time removed and this retarget removes
+// the wrong-block class of risk entirely.
 //
-// Round 11 changes:
-//   (1) SHAPE B IS OUT OF THE RUNTIME PATH behind the compile-time flag
-//       below (default false). The code stays in the source, cited to the
-//       bisection above, so the exact killer remains reviewable; it is
-//       unreachable in any build we flash.
-//   (2) Shape A hardening for the LASTTX stall (evA=4): round 10 armed
-//       TXD/RXD/ADDRESS BEFORE the ENABLE 0->6 switch and re-armed only
-//       TXD after it — if the mode switch resets any channel register,
-//       RXD.MAXCNT=0 at STARTTX hangs the sequence exactly as observed
-//       (sequence started, byte never completes, no NACK). Now: capture
-//       PSEL at entry (TWI mode, mbed's working values), rewrite
-//       PSEL+ADDRESS+TXD+RXD inside the DISABLED window, then read all
-//       of it back right after the switch (pscl/psda/addr/rmax = did the
-//       switch wipe config?), then re-arm BOTH TXD and RXD again after
-//       ENABLE=6 immediately before STARTTX (belt and braces — covers
-//       "write-when-disabled ignored" and "switch-resets" alike).
-//   (3) Word-aligned DMA buffers: regAddrWord (uint32_t, low byte = the
-//       register address — little-endian sends it first), chipIdWord in
-//       the probe, and fastData_ (alignas(4)) — EasyDMA pointers are
-//       most robust aligned; an unaligned TXD source that the TWIM cannot
-//       fetch would produce exactly evA=4 (TXSTARTED, byte never on the
-//       wire, no NACK).
-//   (4) New evidence fields: shts (SHORTS readback), tamt (TXD.AMOUNT —
-//       0 = the byte never completed -> address-phase stall; 1 = byte
-//       went out -> event side), errsrc (ANACK/DNACK/OVERRUN), and
-//       evA2/tamt2/slow — a diagnostic-only 100 ms extended window after
-//       the primary timeout (validation calls only): slow=1 means the
-//       transfer eventually completed (merely slow -> next round can
-//       widen the timeout), an unchanged evA2 means truly stuck (-> next
-//       round's stop-between redesign: TWO separate transfers with a
-//       full teardown between phases, isolating the operation that
-//       killed shape B). The extended window never upgrades `ok` — a
-//       >10 ms 1-byte transfer is useless for FIFO throughput anyway.
-//   (5) Teardown clears ERRORSRC (write-1-to-clear) so a stale ANACK can
-//       never poison the next stock transfer's error check.
+// kTwiBase is the SINGLE named instance constant — derived from the
+// evidence above, not one of two hardcoded candidates. All TWIM-mode
+// work (twimBurstRead, the ENABLE switch, applyTwiClock's direct
+// FREQUENCY write, teardown) and the NVIC line follow it; the probe's
+// PROBE i2cmap dump prints raw PSEL/ENABLE/FREQUENCY from BOTH bases
+// every boot so the identification is hardware-confirmed each session.
+//
+// Round-12 hardening for operating on the ACTIVE block: on a failed
+// transfer, TASKS_STOP + a bounded wait now runs BEFORE teardown —
+// round-10 had it (as shape B's first step) and round-11 dropped it
+// with shape B; without it the ENABLE=5 mode switch could land
+// mid-transfer on the live bus.
 //
 // Register-map note (parsed from nrf52840.h, both struct views): ENABLE
 // (0x500), PSEL.SCL/SDA (0x508/0x50C), FREQUENCY (0x524), ADDRESS
 // (0x588), SHORTS (0x200) and the task/STOPPED/ERROR offsets are
-// IDENTICAL between NRF_TWI_Type and NRF_TWIM_Type — and build 5 proves
-// the 5->0->6->5 round trip preserves them (stock I2C works after
-// teardown). Only RXD/TXD differ (byte regs vs EasyDMA PTR/MAXCNT/
-// AMOUNT/LIST), which is why TXD/RXD are re-armed per phase.
+// IDENTICAL between NRF_TWI_Type and NRF_TWIM_Type — TWI and TWIM are
+// two modes of one block selected by ENABLE (5=TWI, 6=TWIM), which is
+// exactly what this code switches. Only RXD/TXD differ (byte regs vs
+// EasyDMA PTR/MAXCNT/AMOUNT/LIST), which is why TXD/RXD are re-armed
+// per phase.
 //
 // Safety gate (fault-before-heartbeat rule): only called from the probe's
 // chip-id validation and — after that passes — from timedBmi2Read for
-// payloads >= kTwimMinBytes; both run strictly after heartbeat #1, begin()
-// is untouched, every wait is bounded (timeout → STOP → teardown → stock
-// fallback), the extended window is validation-only and bounded (100 ms),
-// and NVIC IRQ4 is restored on every path.
+// payloads >= kTwimMinBytes; both run strictly after heartbeat #1,
+// begin()'s clock line is behavior-identical (it writes the same K400
+// setClock already put there), every wait is bounded (timeout → STOP →
+// teardown → stock fallback), the extended window is validation-only and
+// bounded (100 ms), and NVIC IRQ3 is restored on every path.
+constexpr uint32_t kTwiBase = 0x40003000UL;  // TWI0/TWIM0 — the Wire1-bound
+                                              // instance (evidence above)
+static_assert(kTwiBase == NRF_TWIM0_BASE, "kTwiBase must be the MDK TWIM0");
 constexpr uint32_t kTwimMinBytes = 64;
 constexpr uint32_t kTwimTimeoutSlackUs = 10000;
 constexpr uint32_t kTwimExtWaitUs = 100000;  // diagnostic-only (validation)
-// ROUND 11: shape B is proven toxic on this board (bisection above).
-// Compile-time off: unreachable in every flashed build; kept for review.
+// ROUND 11: shape B is proven toxic on this board (bisection in round-11
+// docs). Compile-time off: unreachable in every flashed build; kept for
+// review.
 constexpr bool kTwimAllowShapeB = false;
 bool gTwimOk = false;          // chip-id validated by the probe
 uint8_t gTwimShape = 0;        // validated shape: 1=repeated start (2 unreachable)
@@ -213,12 +202,15 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
   diag->en = 0xFF;
   if (buf == nullptr || len == 0 || len > 255) return false;
 
-  NRF_TWIM_Type* twim = NRF_TWIM1;
+  NRF_TWIM_Type* twim = reinterpret_cast<NRF_TWIM_Type*>(kTwiBase);
   // Word-aligned DMA source for the register address (round 11): the
   // little-endian first byte is `reg`, and aligned pointers remove the
   // EasyDMA-alignment question from the stall list.
   uint32_t regAddrWord = reg;
-  NVIC_DisableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
+  // IRQ line of the ACTIVE instance (round 12): TWI0/TWIM0 share IRQ3
+  // (SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0) — rounds 9-11 masked IRQ4,
+  // which belongs to the pinless TWI1 and never touched the stock path.
+  NVIC_DisableIRQ(SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0_IRQn);
   diag->ev0 = twimEventFlags(twim);          // leftovers from TWI-mode history
   const uint32_t pscl0 = twim->PSEL.SCL;     // mbed's working pin config
   const uint32_t psda0 = twim->PSEL.SDA;
@@ -236,7 +228,7 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
   twim->RXD.PTR = (uint32_t)buf;
   twim->RXD.MAXCNT = len;
   twim->RXD.LIST = 0;
-  twim->ENABLE = 6;                          // TWIM (EasyDMA)
+  twim->ENABLE = 6;                          // TWIM (EasyDMA) — same block
   diag->en = uint8_t(twim->ENABLE & 0x0Fu);
   diag->evsw = twimEventFlags(twim);         // did the switch raise events?
   diag->pscl = twim->PSEL.SCL;
@@ -288,13 +280,11 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
   }
 
   // Shape B — PROVEN TOXIC ON THIS BOARD (round-11 bisection: builds 2/4
-  // dead, 3/5 alive; every wait inside B is bounded, so the wedge is in
-  // B's state operations — STOP on A's never-stopped transfer, a second
-  // STARTTX/STARTRX on an active TWIM, ENABLE=5 mid-transfer). Kept only
-  // behind this compile-time flag for review; unreachable in flashed
-  // builds. If a stop-between shape is ever needed, the evidence-backed
-  // design is TWO separate transfers with a FULL teardown between phases
-  // (never touching an active state machine).
+  // dead, 3/5 alive). Kept only behind this compile-time flag for
+  // review; unreachable in flashed builds. If a stop-between shape is
+  // ever needed, the evidence-backed design is TWO separate transfers
+  // with a FULL teardown between phases (never touching an active state
+  // machine).
   if (kTwimAllowShapeB && !ok && (shapePref == 0 || shapePref == 2)) {
     twim->TASKS_STOP = 1;
     uint8_t f = 0;
@@ -323,15 +313,32 @@ bool twimBurstRead(uint8_t reg, uint8_t* buf, uint32_t len,
     }
   }
 
-  // Teardown on EVERY path — proven by rounds 9-10 build 5: the stock
-  // path keeps working after this sequence (drain=411/0/0, tdata normal).
+  // Round 12: release a bus left mid-transfer BEFORE the mode switch —
+  // on the ACTIVE instance an ENABLE=5 switch mid-transfer could hold
+  // SCL/SDA. Bounded (2 ms): if the STOP never completes we switch
+  // anyway (the readbacks/teardown still restore a defined state).
+  if (!ok) {
+    twim->TASKS_STOP = 1;
+    uint8_t f = 0;
+    uint16_t a = 0;
+    uint8_t to = 0;
+    twimWaitStopped(twim, 2000, &f, &a, &to);
+  }
+
+  // Teardown on EVERY path. HONESTY NOTE (round 12): rounds 9-11's
+  // build-5 "proof" that stock survives this sequence was really proof
+  // that we NEVER TOUCHED the live block (everything ran on the pinless
+  // TWI1) — on the ACTIVE instance this sequence is unproven, which is
+  // why the STOP-before-teardown above, the bounded waits, the PSEL
+  // read-then-rewrite (no-op), the ERRORSRC clear and the chip-id gate
+  // before any FIFO use all matter here.
   twim->SHORTS = 0;
   twim->ENABLE = 5;  // TWI — the mode mbed's driver runs in
   twimClearEvents(twim);
   twim->ERRORSRC = twim->ERRORSRC;  // write-1-to-clear: a stale ANACK from
                                     // my phase must not poison the next
                                     // stock transfer's error check
-  NVIC_EnableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
+  NVIC_EnableIRQ(SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0_IRQn);
   return ok;
 }
 
@@ -705,17 +712,24 @@ constexpr uint32_t kLossEventSamples = 200;
 // The BMI270 is specified up to 400 kHz, where the same load takes ~2.5 ms
 // of wire time (the boot self-check prints the measured load time).
 constexpr uint32_t kI2CClockHz = 400000;
-static_assert(kI2CClockHz == 400000, "applyTwi1Clock encodes K400");
+static_assert(kI2CClockHz == 400000, "applyTwiClock encodes K400");
 
-// Applies the drain clock to Wire1 (TWI1). mbed's setClock() caches the
-// rate in the driver object — nrfx writes TWI FREQUENCY at init — so the
-// register is written directly as well; the boot probe's twi= readback
-// (TWI1 FREQUENCY @0x40004524) proves which value is actually active.
-// K400 = 0x06680000 (nrf52840_bitfields.h); the BMI270 is specified to
-// 400 kHz.
-void applyTwi1Clock() {
+// Applies the drain clock to the ACTIVE TWI instance (kTwiBase = TWI0,
+// round-12 evidence). CORRECTED NARRATIVE (round 12): rounds 6-11
+// believed mbed's setClock() only cached the rate and wrote the
+// register "directly" — but that direct write targeted 0x40004524
+// (TWI1) while the wire lives on TWI0, so it was a no-op for the bus.
+// Hardware evidence: TWI0.FREQUENCY (0x40003524) reads K400 and the
+// only writer that can put K400 there is the Wire1.setClock path
+// (round-6's twi=6680000/6680000 showed BOTH bases at K400 — TWI0's
+// from setClock, TWI1's from our own write read back by ourselves),
+// and the bus timing (192 B in ~5 ms) proves the wire was never at the
+// nrfx 100 kHz init default. The direct write below is now redundant
+// hardening on the CORRECT base; the probe's twi= readback confirms
+// both. K400 = 0x06680000 (nrf52840_bitfields.h).
+void applyTwiClock() {
   Wire1.setClock(kI2CClockHz);
-  *(volatile uint32_t*)0x40004524UL = 0x06680000UL;
+  *(volatile uint32_t*)(kTwiBase + 0x524UL) = 0x06680000UL;
 }
 
 // Keep-up verdict threshold (round 7): one drain batch arrives every
@@ -758,7 +772,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // Must follow imu.begin(): the library's begin() calls Wire.begin(),
     // which recreates the mbed I2C object and would reset any clock set
     // before it.
-    applyTwi1Clock();
+    applyTwiClock();
     imu.onInterrupt(onWatermarkInterrupt);
     imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
     // Re-assert the clock after the library's last I2C configuration
@@ -766,7 +780,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // watermark to the drain batch: with INT1 (non-latched FWM) as the
     // level gate, pin-high guarantees kDrainBatchPairs pairs are present
     // and one register read loads them all.
-    applyTwi1Clock();
+    applyTwiClock();
     // ROUND 8 — NO instrumentation hooks in begin()! The round-7 build
     // added bmi2_set_adv_power_save(BMI2_DISABLE) + the transaction-timer
     // install here and crashed the board BEFORE the first serial line
@@ -826,6 +840,68 @@ void ImuCapture::runDrainProbe() {
   Serial.print(apsRslt);
   Serial.print(" aps=");
   Serial.println(aps);
+  // Round 12: instance identification — raw registers from BOTH bases,
+  // printed BEFORE the transfer attempt (phase-line discipline: the
+  // evidence reaches the host even if the attempt never returns).
+  // Evidence chain (see the TWIM block header): TWI0 (0x40003000) is the
+  // Wire1-bound instance — TWI1.PSEL read 0xFFFFFFFF in round 11 (never
+  // configured), TWI0.FREQUENCY = K400 written only by the setClock
+  // path, and the variant binds Wire1 (pins 30/31) to P0_14/P0_15
+  // (g_APinDescription[30/31], PinNames.h I2C_SDA1 = p14).
+  // Expected: t0pscl/t0psda = small pin values, CONNECT (bit31) = 0,
+  // low5 bits 15/14 (P0.15 SCL / P0.14 SDA, plus optional pull/drive
+  // bits), t0en=5 (mbed legacy TWI mode), t0fr=0x6680000 (setClock);
+  // t1pscl/t1psda=0xFFFFFFFF (never configured), t1en=5 (round 9-11
+  // teardown residue on the pinless block), t1fr=0x6680000 (our own
+  // historical write to 0x40004524, read back by ourselves).
+  volatile uint32_t* const t0 =
+      reinterpret_cast<volatile uint32_t*>(0x40003000UL);
+  volatile uint32_t* const t1 =
+      reinterpret_cast<volatile uint32_t*>(0x40004000UL);
+  const uint32_t t0pscl = t0[0x508u / 4u];
+  const uint32_t t0psda = t0[0x50Cu / 4u];
+  const uint32_t t0en = t0[0x500u / 4u] & 0x0Fu;
+  const uint32_t t0fr = t0[0x524u / 4u];
+  const uint32_t t1pscl = t1[0x508u / 4u];
+  const uint32_t t1psda = t1[0x50Cu / 4u];
+  const uint32_t t1en = t1[0x500u / 4u] & 0x0Fu;
+  const uint32_t t1fr = t1[0x524u / 4u];
+  // CONNECT (bit31) = 0 with a non-sentinel value ⇒ real pins present.
+  // (A wrong kTwiBase degrades to the proven pinless-block pattern:
+  // id=0, the chip-id gate refuses, the stock path stays untouched.)
+  auto connected = [](uint32_t v) {
+    return v != 0xFFFFFFFFu && v != 0u && ((v >> 31) & 1u) == 0u;
+  };
+  const bool c0 = connected(t0pscl);
+  const bool c1 = connected(t1pscl);
+  const char* active =
+      (c0 && !c1) ? "0" : (c1 && !c0) ? "1" : (c0 && c1) ? "both" : "none";
+  Serial.print("PROBE i2cmap bind=Wire1 sda=");
+  Serial.print(PIN_WIRE_SDA1);
+  Serial.print(" scl=");
+  Serial.print(PIN_WIRE_SCL1);
+  Serial.print(" sdn=0x");
+  Serial.print(uint32_t(g_APinDescription[PIN_WIRE_SDA1].name), HEX);
+  Serial.print(" scln=0x");
+  Serial.print(uint32_t(g_APinDescription[PIN_WIRE_SCL1].name), HEX);
+  Serial.print(" active=");
+  Serial.println(active);
+  Serial.print("PROBE i2cmap0 pscl=0x");
+  Serial.print(t0pscl, HEX);
+  Serial.print(" psda=0x");
+  Serial.print(t0psda, HEX);
+  Serial.print(" en=");
+  Serial.print(t0en);
+  Serial.print(" fr=0x");
+  Serial.println(t0fr, HEX);
+  Serial.print("PROBE i2cmap1 pscl=0x");
+  Serial.print(t1pscl, HEX);
+  Serial.print(" psda=0x");
+  Serial.print(t1psda, HEX);
+  Serial.print(" en=");
+  Serial.print(t1en);
+  Serial.print(" fr=0x");
+  Serial.println(t1fr, HEX);
   // Round 9: validate the TWIM EasyDMA burst path on a KNOWN register
   // before it goes near FIFO data — a mismatch or timeout leaves
   // gTwimOk=false and every large read stays on the stock path (pfix=off
@@ -970,7 +1046,7 @@ void ImuCapture::runDrainProbe() {
       // last bus operation before re-measuring.
       Wire1.end();
       Wire1.begin();
-      applyTwi1Clock();
+      applyTwiClock();
     }
     pinGateOk_ = measured;
     // Phase line: survived the pin wait + load attempts (or timed out).
