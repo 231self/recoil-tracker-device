@@ -8,8 +8,8 @@
 // accel peak + flip gyro signature; anything else is unknown).
 //
 // Build (from the repo root):
-//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
-//     firmware/host-tests/segmentation_test.cpp \
+//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker
+//     firmware/host-tests/segmentation_test.cpp
 //     firmware/recoil-tracker/segmentation.cpp -o build/segmentation_test
 //   ./build/segmentation_test
 // Exit 0 = all checks pass.
