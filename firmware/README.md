@@ -98,7 +98,8 @@ firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
-`PROBE start` → `PROBE wait pinseen=… why=…` → `PROBE regs` →
+`PROBE start` → `PROBE hooks tmr=… apsrslt=… aps=…` →
+`PROBE wait pinseen=… why=…` → `PROBE regs` →
 `SELF_CHECK_OK|FAIL drain-batch-us=… keepup=… tries=… samples=…
 aps=… read=… ext=… tdata=… tcfg=… tdelay=… tint=… tlen=… us96=…
 pinseen=… pinlvl=… why=…
@@ -111,7 +112,7 @@ OK/FAIL tracks only whether a fast load ever succeeded — exactly what
 `tdata`/`tcfg`/`tdelay` name the two I2C transactions + the driver's
 APS delay inside that read (they sum to `read`); `tint`/`tlen` time the
 fallback gate's small reads as a fixed-cost baseline; `aps` is the
-PWR_CONF.ADV_POWER_SAVE read-back (0 after the init-time disable);
+PWR_CONF.ADV_POWER_SAVE read-back (0 after the probe-time disable);
 `us96` is a timed 96-byte twin read — so the
 last line seen always
 pinpoints the step a probe fault would have hit, and heartbeat #1 is
@@ -156,7 +157,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, seven rounds):**
+- **Drain (bulk path — gap report P0-3 fix, eight rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -344,8 +345,12 @@ watermark between drains).
   `fifoOverflows` ≈ 0, `dropped` stable, `wmedge`/`wmfire` non-zero
   (≈2 per batch / ≈100 per s), `pass` high (passes return promptly) —
   pending bench (not hardware-verified).**
-  7. **Round 7 (the load-time remainder gets a name):** the round-6
-     bench read `SELF_CHECK_FAIL drain-batch-us=10455 tries=1
+  7. **Round 7 (the load-time remainder gets a name):** — NOTE: this
+     build flashed as `ee40a1f7` **crashed the board before the first
+     serial line and before advertising**; its two pre-heartbeat hooks
+     were the only delta vs the proven round-6 build, so round 8 moved
+     them past heartbeat #1 (the round-7 analysis and instrumentation
+     below are otherwise valid and retained). Bench data: `SELF_CHECK_FAIL drain-batch-us=10455 tries=1
      read=10298 ext=128 us96=3704 pinseen=1 pinlvl=1 why=0 wmreg=C0
      mapreg=2 ioreg=0 twi=6680000/6680000` and a later heartbeat
      `pin=ok drain=426/0/0 batchUs=10294/157 pass=53–55
@@ -402,6 +407,48 @@ watermark between drains).
   10 ms arrival period with margin → `rate` ≈ 8000 per 5 s,
   `fifoOverflows` ≈ 0 at rest, `dropped` stable — pending bench (not
   hardware-verified).**
+  8. **Round 8 (round-7 flash crashed the board — hooks moved past
+     heartbeat #1):** `ee40a1f7` (host gates green) produced **zero
+     serial lines, no advertising, USB enumerating** — dead between the
+     boot prints and `bleService.begin()`, i.e. inside `startSession()`
+     → `ImuCapture::begin()`. The round-7 pre-heartbeat delta was
+     exactly two statements: `bmi2_set_adv_power_save(BMI2_DISABLE)`
+     (the only new I2C transaction) and the transaction-timer pointer
+     install (pure stores — statically incapable of faulting). Suspect
+     audit: (a) recursion — impossible in the committed code (originals
+     captured before overwrite, constant-init null, single install) and
+     now structurally guarded (never capture our own wrapper; both
+     wrappers bail before calling a null chain); (b) signature —
+     `BMI2_INTF_RETURN_TYPE = int8_t` verified, compiler-enforced;
+     (c) install-before-library-init — impossible: install ran after
+     `imu.begin()` sets `bmi2.read` at its top; (d) interrupt context —
+     wrappers only run where `dev->read` runs (loop context; the
+     library's event thread only flips flags). The exact fault/hang
+     instruction was not locatable statically (same as round 5), so the
+     fix is structural:
+     - **`begin()` reverted to the round-6 form byte-for-byte** (diff
+       vs `45e6b8da`: no code change, comments only) — and
+       `imu_capture.h` + the sketch are code-identical to round 6 too.
+       Zero round-7/8 code now executes before heartbeat #1.
+     - **Both hooks moved into `runDrainProbe()`**, which the sketch
+       only calls on `heartbeatCount==1` — setup(), advertising, and
+       heartbeat #1 can never be held hostage by instrumentation
+       (round-5's guarantee now covers every round-7 hook).
+     - **Defensive hooks:** an APS failure is ignored (the 450 µs
+       driver delay stays and `tdelay=` names it); the wrapper install
+       either fully succeeds or leaves the stock pointers untouched
+       (`tmr=off`, timing fields read 0); both wrappers return before
+       calling a null chain (read → `BMI2_E_COM_FAIL` → loads fail →
+       proven fallback → degraded fields; delay → skipped).
+     - **`PROBE hooks tmr=… apsrslt=… aps=…` phase line** prints
+       AFTER the hooks: a fault inside them leaves `PROBE start` as
+       the last line (that block is the only code between the two
+       lines); a fault anywhere later leaves `PROBE hooks …` — one-line
+       bisect without reflashing.
+  **Expected after round 8: boot line + `BLE advertising as …` +
+  heartbeat #1 visible unconditionally, then `PROBE hooks tmr=ok
+  apsrslt=0 aps=0`, then `SELF_CHECK_… aps=0 tdelay≈2 tdata/tcfg/
+  tint/tlen named …` — pending bench (not hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
