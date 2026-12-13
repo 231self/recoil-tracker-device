@@ -871,6 +871,12 @@ The firmware also runs the empty-list hash self-check at boot
 | Renode bench check | CI `renode-check` | **`nano-serial-check` only** — emulated UART/LED boot smoke |
 | `protocol/validate.sh` | run locally (python3 + shasum) | golden hashes recompute byte-exactly |
 
+Bench evidence from real hardware runs — the motion matrix (what was shaken and
+what fired), the twelve throughput rounds, the confirmed rest/shake numbers, and
+the BLE end-to-end runs — is recorded in
+[`docs/hardware-test-matrix.md`](../docs/hardware-test-matrix.md), with the raw
+serial/E2E logs under `docs/evidence/`.
+
 **Renode does not run this sketch**: the bench model does not emulate the
 BMI270 over I2C or the nRF52840 SoftDevice BLE stack, so the tracker's
 hardware paths cannot be exercised there. On-target verification therefore
