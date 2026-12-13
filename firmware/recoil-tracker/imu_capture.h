@@ -65,8 +65,11 @@ class ImuCapture {
   // heartbeat, so setup() always completes (advertising + heartbeat #1
   // are never held hostage by a probe fault) and the probe's evidence
   // prints with the serial port already open. Raises the watermark to
-  // the drain batch, verifies the INT1 pin gate + one fast batch load,
-  // reads the config registers back, and degrades to the stock
+  // the drain batch, collects up to three fast batch loads (fastest =
+  // the authoritative drain-batch-us), reads the config registers,
+  // APS bit, and per-transaction timings back, prints ONE verdict
+  // (SELF_CHECK_OK/FAIL = gate only; keepup=ok|slow = advisory speed
+  // against the arrival period), and degrades to the stock
   // available() fallback (pin=fail) instead of ever killing the boot.
   void runDrainProbe();
 

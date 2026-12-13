@@ -31,6 +31,52 @@ const capture::SanitizeLimits kSanitizeLimits;
 constexpr uint16_t kFifoReadBytes =
     uint16_t(ImuCapture::kDrainBatchPairs) * 12u;
 
+// Per-transaction load timing (round 7). bmi2_read_fifo_data() is a
+// black box — FIFO_DATA read + APS delay + FIFO_CONFIG read — so round
+// 6 could only time it as one block and left ~4-5 ms of the 10.3 ms
+// load unattributed. These wrappers replace dev->read/dev->delay_us
+// (installed once in ImuCapture::begin, chained to the library's
+// originals) and stamp every transaction inside the driver;
+// loadWatermarkBatch() snapshots them per load. Cost: four micros()
+// calls per transaction (µs-scale) against ms-scale reads.
+bmi2_read_fptr_t gBmi2Read = nullptr;
+bmi2_delay_fptr_t gBmi2Delay = nullptr;
+uint32_t gTxnFifoDataUs = 0;  // BMI2_FIFO_DATA_ADDR read (192 B batch)
+uint32_t gTxnCfgReadUs = 0;   // other register reads (FIFO_CONFIG 2 B)
+uint32_t gTxnDelayUs = 0;     // driver delay inside the load (APS wait)
+
+int8_t timedBmi2Read(uint8_t reg, uint8_t* data, uint32_t len,
+                     void* intf) {
+  uint32_t t0 = micros();
+  int8_t rslt = gBmi2Read(reg, data, len, intf);
+  uint32_t dt = micros() - t0;
+  if (reg == BMI2_FIFO_DATA_ADDR) {
+    gTxnFifoDataUs = dt;
+  } else {
+    gTxnCfgReadUs += dt;
+  }
+  return rslt;
+}
+
+void timedBmi2Delay(uint32_t period, void* intf) {
+  uint32_t t0 = micros();
+  gBmi2Delay(period, intf);
+  gTxnDelayUs += micros() - t0;
+}
+
+// Installs the timing wrappers on a bmi2_dev (idempotent: the originals
+// are captured on first use, so repeated installs keep chaining to the
+// library functions, never to the wrappers themselves).
+void installTransactionTimers(struct bmi2_dev* dev) {
+  if (dev == nullptr || dev->read == nullptr || dev->delay_us == nullptr) {
+    return;
+  }
+  if (gBmi2Read == nullptr) gBmi2Read = dev->read;
+  if (gBmi2Delay == nullptr) gBmi2Delay = dev->delay_us;
+  dev->read = timedBmi2Read;
+  dev->delay_us = timedBmi2Delay;
+}
+
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
 // reuses its pin/config setup with the 1600 Hz paired ODR required by
 // OpenSpec task 2.1 (bore-frame capture at 1.6 kHz).
@@ -80,11 +126,22 @@ class TrackerImu : public BoschSensorClass {
       loadWhy_ = 1;
       lastBatchReadUs_ = 0;
       lastBatchExtractUs_ = 0;
+      txnFifoDataUs_ = 0;
+      txnCfgReadUs_ = 0;
+      txnDelayUs_ = 0;
       return 0;
     }
+    // Reset the per-transaction stamps so the members below describe
+    // THIS load only (round 7: tdata + tdelay + tcfg ≈ read=).
+    gTxnFifoDataUs = 0;
+    gTxnCfgReadUs = 0;
+    gTxnDelayUs = 0;
     uint32_t tRead = micros();
     int8_t readRslt = bmi2_read_fifo_data(&fastFrame_, dev_);
     lastBatchReadUs_ = micros() - tRead;
+    txnFifoDataUs_ = gTxnFifoDataUs;
+    txnCfgReadUs_ = gTxnCfgReadUs;
+    txnDelayUs_ = gTxnDelayUs;
     if (readRslt != BMI2_OK) {
       loadWhy_ = 2;
       lastBatchExtractUs_ = 0;
@@ -139,6 +196,13 @@ class TrackerImu : public BoschSensorClass {
   // Phase split of the last loadWatermarkBatch() (see loadWatermarkBatch).
   uint32_t lastBatchReadUs() const { return lastBatchReadUs_; }
   uint32_t lastBatchExtractUs() const { return lastBatchExtractUs_; }
+  // Per-transaction split of the last load's read phase (round 7):
+  // txnFifoDataUs = the 192 B FIFO_DATA I2C transaction, txnCfgReadUs =
+  // the 2 B FIFO_CONFIG read, txnDelayUs = the driver's APS delay —
+  // the three sum to lastBatchReadUs (plus µs-scale call overhead).
+  uint32_t txnFifoDataUs() const { return txnFifoDataUs_; }
+  uint32_t txnCfgReadUs() const { return txnCfgReadUs_; }
+  uint32_t txnDelayUs() const { return txnDelayUs_; }
 
   // Probe-only timing discriminator (round 6): one stock-shaped 96-byte
   // FIFO read — same transport as loadWatermarkBatch, half the bytes,
@@ -251,6 +315,9 @@ class TrackerImu : public BoschSensorClass {
   uint8_t loadWhy_ = 0;  // last loadWatermarkBatch failure step
   uint32_t lastBatchReadUs_ = 0;     // phase 1 (I2C read) of the last load
   uint32_t lastBatchExtractUs_ = 0;  // phase 2 (extract) of the last load
+  uint32_t txnFifoDataUs_ = 0;  // FIFO_DATA transaction of the last load
+  uint32_t txnCfgReadUs_ = 0;   // FIFO_CONFIG read of the last load
+  uint32_t txnDelayUs_ = 0;     // driver APS delay of the last load
 };
 
 TrackerImu imu;
@@ -294,13 +361,19 @@ void applyTwi1Clock() {
   *(volatile uint32_t*)0x40004524UL = 0x06680000UL;
 }
 
-// Batch-load budget for the boot self-check: one drain batch of
-// kDrainBatchPairs pairs must load within the time kDrainBatchPairs pairs
-// are produced (16 * 625 us = 10 ms at 1600 Hz) for the drain to keep up
-// with the ODR. A ~10000 us reading means the load is wire-time-bound at
-// ~100 kHz; a ~4-7 ms reading means the 400 kHz clock is active.
-constexpr uint32_t kBatchBudgetUs =
-    uint32_t(ImuCapture::kDrainBatchPairs) * 625u;
+// Keep-up verdict threshold (round 7): one drain batch arrives every
+// 16 * 625 = 10000 us at 1600 Hz paired, and the load must beat that
+// arrival period with headroom for loop overhead (pops, BLE) before the
+// drain can sustain 1600 pairs/s. The SELF_CHECK keepup= field compares
+// the best measured load against this 10% margin — it is ADVISORY
+// only: the gate verdict (SELF_CHECK_OK/FAIL, pin=) never depends on
+// speed, because the fast path still beats the fallback (~742/s) by
+// ~2x even when the load is over budget.
+constexpr uint32_t kBatchKeepUpUs = 9000;
+// Successful loads the boot probe collects for its verdict (the fastest
+// sample is authoritative — contention only ever inflates a sample, so
+// min = cleanest transport cost).
+constexpr int kProbeSamples = 3;
 // How long the self-check waits for the first watermark level (the FIFO
 // reaches kDrainBatchPairs pairs in 12 ms at 1600 Hz).
 constexpr uint32_t kPinWaitTimeoutMs = 250;
@@ -337,6 +410,21 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // level gate, pin-high guarantees kDrainBatchPairs pairs are present
     // and one register read loads them all.
     applyTwi1Clock();
+    // Round 7 (a): configure_sensor()'s bmi2_set_sensor_config ends by
+    // re-enabling advanced power save, and bmi2_read_fifo_data() then
+    // pays dev->delay_us(450) after EVERY FIFO read — ~450 us of a
+    // ~10.3 ms load waiting on an interface state that buys nothing at
+    // 1600 Hz streaming. Disable APS once at init (PWR_CONF bit0); the
+    // probe's SELF_CHECK aps= read-back proves it landed and tdelay=
+    // shows the delay drop to ~2 us.
+    if (imu.dev() != nullptr) {
+      bmi2_set_adv_power_save(BMI2_DISABLE, imu.dev());
+    }
+    // Round 7 (b): stamp every dev->read / dev->delay_us so the
+    // SELF_CHECK line can name each transaction inside
+    // bmi2_read_fifo_data (tdata/tdelay/tcfg) instead of leaving the
+    // ~4-5 ms remainder unattributed.
+    installTransactionTimers(imu.dev());
     // NOTE: the watermark is raised to the drain batch (16 pairs / 192 B)
     // by runDrainProbe() — which the sketch runs only AFTER the first
     // heartbeat — so the first heartbeats run on the stock 96-byte
@@ -365,44 +453,65 @@ void ImuCapture::runDrainProbe() {
   // the last line seen on the bench identifies the faulting step
   // (hardware bisect without reflashing different builds).
   Serial.println("PROBE start");
-  int tries = 0;
-  bool measured = false;
-  bool pinSeen = false;  // did INT1 ever read high during the waits?
-  uint32_t finalUs = 0;
-    // Measure one fast batch load and deliver it. A load that misses the
-    // keep-up budget (kBatchBudgetUs) means the bus is still at its
-    // 100 kHz default — 192+2 byte-times is ≈19 ms on the wire there vs
-    // ≈5.5 ms at 400 kHz — so rebuild the Wire1 bus object and re-apply
-    // the clock, then measure again (one repair attempt). Every
-    // measured batch is delivered: the probes never lose data.
+  int tries = 0;          // bus-repair attempts (0..1)
+  bool measured = false;  // gate: at least one fast load succeeded
+  bool pinSeen = false;   // did INT1 ever read high during the waits?
+  int samples = 0;        // successful loads collected
+  // Round 7 (c): ONE deterministic verdict. The probe collects up to
+  // kProbeSamples successful loads and reports the FASTEST as the
+  // authoritative drain-batch-us (contention only inflates a sample, so
+  // min = clean transport cost). The gate opens on the FIRST success —
+  // a slow load must never keep the fast path off (it still beats the
+  // ~742/s fallback by ~2x at 10.3 ms) — and speed is the separate
+  // advisory keepup= field against kBatchKeepUpUs. The round-6 flap
+  // (SELF_CHECK_FAIL at 10455 while the same run enabled pin=ok) came
+  // from folding speed into the verdict.
+  uint32_t bestUs = 0;
+  uint32_t bestReadUs = 0;
+  uint32_t bestExtUs = 0;
+  uint32_t bestDataUs = 0;
+  uint32_t bestCfgUs = 0;
+  uint32_t bestDelayUs = 0;
+    // Collect the sample loads and deliver every one of them (probe data
+    // is never lost). A bus repair is attempted only while ZERO loads
+    // have succeeded (dead bus) — never to chase a slow-but-working one.
     for (;;) {
       uint32_t waitStart = millis();
-      int batch = 0;
-      uint32_t batchUs = 0;
-      while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs) {
+      while (uint32_t(millis() - waitStart) < kPinWaitTimeoutMs &&
+             samples < kProbeSamples) {
         if (imu.watermarkLevel()) {
           pinSeen = true;
           uint32_t t0 = micros();
-          batch = imu.loadWatermarkBatch();
-          batchUs = micros() - t0;
-          if (batch > 0) break;
+          int batch = imu.loadWatermarkBatch();
+          uint32_t batchUs = micros() - t0;
+          if (batch > 0) {
+            samples++;
+            measured = true;
+            fastLoads_++;
+            lastBatchUs_ = batchUs;
+            if (bestUs == 0 || batchUs < bestUs) {
+              bestUs = batchUs;
+              bestReadUs = imu.lastBatchReadUs();
+              bestExtUs = imu.lastBatchExtractUs();
+              bestDataUs = imu.txnFifoDataUs();
+              bestCfgUs = imu.txnCfgReadUs();
+              bestDelayUs = imu.txnDelayUs();
+            }
+            // Deliver the measured batch — probe data is never lost.
+            pendingInBatch_ = batch;
+            poppedInBatch_ = 0;
+            batchPairs_ = batch;
+            batchDrainMs_ = millis();
+            popPendingBatch();
+          } else {
+            delay(1);  // transient load failure: keep polling
+          }
+        } else {
+          delay(1);
         }
-        delay(1);
       }
-      if (batch > 0) {
-        measured = true;
-        finalUs = batchUs;
-        fastLoads_++;
-        lastBatchUs_ = batchUs;
-        // Deliver the measured batch — probe data is never lost.
-        pendingInBatch_ = batch;
-        poppedInBatch_ = 0;
-        batchPairs_ = batch;
-        batchDrainMs_ = millis();
-        popPendingBatch();
-        if (batchUs <= kBatchBudgetUs) break;
-      }
-      if (tries >= 1) break;
+      if (samples > 0) break;  // gate open — the verdict is settled
+      if (tries >= 1) break;   // one repair already tried
       tries++;
       // Repair: rebuild the bus object (the library's begin() creates the
       // mbed I2C at its 100 kHz default) and re-apply the clock as the
@@ -458,7 +567,31 @@ void ImuCapture::runDrainProbe() {
       // available() fallback keeps its full visibility.
       bmi2_set_fifo_wm(uint16_t(kFifoBatchSize * (6 + 6)), imu.dev());
     }
-    bool ok = measured && finalUs <= kBatchBudgetUs;
+    // Per-transaction diagnostics (round 7): tint/tlen time the FALLBACK
+    // gate's two small reads (int_status / fifo_length) as a fixed-cost
+    // baseline for a tiny transaction; aps= reads back
+    // PWR_CONF.ADV_POWER_SAVE after the init-time disable (must be 0).
+    uint32_t tintUs = 0;
+    uint32_t tlenUs = 0;
+    uint8_t aps = 0xFF;
+    if (imu.dev() != nullptr) {
+      uint16_t intStatus = 0;
+      uint32_t t0 = micros();
+      bmi2_get_int_status(&intStatus, imu.dev());
+      tintUs = micros() - t0;
+      uint16_t fifoLen = 0;
+      t0 = micros();
+      bmi2_get_fifo_length(&fifoLen, imu.dev());
+      tlenUs = micros() - t0;
+      bmi2_get_adv_power_save(&aps, imu.dev());
+    }
+    // ONE gate, ONE verdict (round 7): OK/FAIL tracks exactly what pin=
+    // reports — whether a fast load ever succeeded. Speed is the
+    // separate advisory keepup= field (best load vs kBatchKeepUpUs, a
+    // 10% margin under the 10 ms arrival period), so a working-but-slow
+    // run can no longer print FAIL while enabling pin=ok.
+    bool ok = measured;
+    bool keepUp = measured && bestUs <= kBatchKeepUpUs;
     // Definitive bus-clock evidence: read back both TWI instances'
     // FREQUENCY register (nRF52840: TWI0 @0x40003000, TWI1 @0x40004000,
     // FREQUENCY @+0x524 — nrf52840.h). 0x01980000 = K100 (100 kHz),
@@ -467,15 +600,36 @@ void ImuCapture::runDrainProbe() {
     uint32_t twi1Freq = *(const volatile uint32_t*)0x40004524UL;
     Serial.print(ok ? "SELF_CHECK_OK drain-batch-us="
                     : "SELF_CHECK_FAIL drain-batch-us=");
-    Serial.print(finalUs);
+    Serial.print(bestUs);
+    // Round 7 verdict fields: keepup (advisory speed vs the arrival
+    // period), samples (loads behind the min), aps (PWR_CONF
+    // read-back), then the transaction breakdown of the BEST load —
+    // read = tdata + tdelay + tcfg (the fast path does exactly two I2C
+    // transactions plus the driver delay; it has no int_status/fifo_len
+    // — tint/tlen below time the FALLBACK gate's small reads as a
+    // baseline) — then ext and the 96-byte twin.
+    Serial.print(" keepup=");
+    Serial.print(keepUp ? "ok" : "slow");
     Serial.print(" tries=");
     Serial.print(tries);
-    // Phase split of the measured 192-byte load (there is no arrival
-    // wait to time — see loadWatermarkBatch) + the 96-byte twin.
+    Serial.print(" samples=");
+    Serial.print(samples);
+    Serial.print(" aps=");
+    Serial.print(aps);
     Serial.print(" read=");
-    Serial.print(imu.lastBatchReadUs());
+    Serial.print(bestReadUs);
     Serial.print(" ext=");
-    Serial.print(imu.lastBatchExtractUs());
+    Serial.print(bestExtUs);
+    Serial.print(" tdata=");
+    Serial.print(bestDataUs);
+    Serial.print(" tcfg=");
+    Serial.print(bestCfgUs);
+    Serial.print(" tdelay=");
+    Serial.print(bestDelayUs);
+    Serial.print(" tint=");
+    Serial.print(tintUs);
+    Serial.print(" tlen=");
+    Serial.print(tlenUs);
     Serial.print(" us96=");
     Serial.print(us96);
     // pin-seen/pin-level/failure-step: pinseen=1+why=0 = gate proved;
@@ -529,7 +683,7 @@ void ImuCapture::poll() {
   // (BLE/tx/pops run between passes) instead of monopolizing it for
   // hundreds of ms. History: one batch per pass once followed loop-pass
   // latency (~280 samples/s) and the library available() gate cost three
-  // register reads (~9.8 ms) per batch — both far over the batch budget
+  // register reads (~9.8 ms) per batch — both far over the 10 ms
   // — so batches repeat within a pass while data is available; the
   // library available() stays as the fallback when the pin gate was not
   // verified at boot. The consumer pops the ring right after this loop.
