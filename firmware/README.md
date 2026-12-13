@@ -99,8 +99,12 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE wait pinseen=… why=…` → `PROBE regs` →
-`SELF_CHECK_OK|FAIL drain-batch-us=… tries=… pinseen=… pinlvl=… why=…
-wmreg=… mapreg=… ioreg=… twi=…` — so the last line seen always
+`SELF_CHECK_OK|FAIL drain-batch-us=… tries=… read=… ext=… us96=…
+pinseen=… pinlvl=… why=…
+wmreg=… mapreg=… ioreg=… twi=…` — `read`/`ext` split the measured
+192-byte load into I2C-read vs extract phases, `us96` is a timed
+96-byte twin read (per-byte vs fixed-stall discriminator) — so the
+last line seen always
 pinpoints the step a probe fault would have hit, and heartbeat #1 is
 printed no matter what the probe does. Throughput is visible directly: `rate=` is the number
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
@@ -116,16 +120,23 @@ onset — rearward/lateral/vertical; `yaw`/`pitch` = rate onsets; `none` = no
 segment yet this session), chunk state,
 `fifoOverflows`, `nonFinite`, `discardedChunks`, and the drain-path
 probes `drain=<fast>/<fb>/<fail>` (which path loaded batches since the
-last heartbeat), `batchUs=<µs>` (last successful batch load — read-shape
-legend: **≈5000–5600 = fast 192 B load @400 kHz; ≈4400 = fallback full
-`available()` @400 kHz (96 B + FIFO_CONFIG read + 4×450 µs APS delays);
-≲700 = int_status-only buffered read; >10000 = 100 kHz-class wire
-time**), `pass=<n>` (loop passes since the last heartbeat → avg pass
+last heartbeat), `batchUs=<read>/<ext>` (phase split of the last fast
+load: `<read>` = `bmi2_read_fifo_data`'s I2C read + 2-byte config read
++ 450 µs APS delay, `<ext>` = the two extractors + pairing — **there
+is no arrival wait anywhere in the load**; shape legend: `<ext>` ≲100
+µs = pure CPU, `<read>` ≈4400 µs = 194 byte-times at 400 kHz wire,
+`<read>` ≈10400 µs = the round-6 value under investigation — the
+probe's `us96=` 96-byte twin splits per-byte transport cost (≈half)
+from a fixed per-read stall (≈same)), `pass=<n>` (loop passes since the
+last heartbeat → avg pass
 period = 5000/pass ms), `pin=<ok|fail>` (the INT1 level gate — reads
-`fail` until the post-heartbeat probe has run, `ok` after it passes), and
-`wmfire=<n>` (watermark interrupt assertions since the last
-heartbeat ≈100/s in steady state — proves FWM→INT1 + pin + GPIOTE
-live).
+`fail` until the post-heartbeat probe has run, `ok` after it passes),
+`wmfire=<n>` (watermark interrupt **rising-edge** assertions since the
+last heartbeat — **reads 0 while a permanent FIFO backlog holds INT1
+high**; returns ≈100/s once the drain keeps up), and `wmedge=<n>`
+(GPIO INT1 level transitions counted in poll() itself — 0 = the pin
+never changed level, ≈2 per drain batch once the FIFO dips below the
+watermark between drains).
 
 ## Capture
 
@@ -136,7 +147,7 @@ live).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, five rounds):**
+- **Drain (bulk path — gap report P0-3 fix, six rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -263,6 +274,67 @@ live).
   **Expected after round 5: `SELF_CHECK_OK drain-batch-us=…` after
   heartbeat #1, then `pin=ok`, `drain=<N>/0/0`, `rate=` ≈ 8000 per 5 s,
   `fifoOverflows` ≈ 0 — pending bench (not hardware-verified).**
+  6. **Round 6 (90 % of target — the arrival-wait theory was wrong):**
+     the round-5 bench read `rate=7168/5s` (1434/s = 90 %),
+     `drain=416/0/0` (100 % fast path), `pin=ok`,
+     `fifoOverflows≈0.7/s`, `pass=13–14/5s`, `batchUs=10407–11313`,
+     `dropped=16`, `wmfire=0`:
+     - **No arrival wait exists.** `poll()` checks the INT1 GPIO level
+       *before* starting the timer, and `loadWatermarkBatch()` is
+       `bmi2_read_fifo_data` (one register read + a 2-byte config read
+       + a 450 µs APS delay — source-verified, no loops or waits) plus
+       pure-CPU extraction: `batchUs` was already the pure load. What
+       blocked was the *pass*: `kMaxBatchesPerPass` was ring-sized (32),
+       so a pass ran 32 back-to-back loads × 10.4 ms ≈ 333 ms and
+       `loop()` executed once per ~370 ms — matching `pass=13–14/5s`
+       (`5000/13.5`).
+     - **The load time is the ceiling:** 16 pairs / 10.4 ms = 1538
+       pairs/s < 1600 — while a load exceeds the 10 ms arrival period
+       of 16 pairs, no scheduling can reach 8000/5 s. The FIFO then
+       never drops below the watermark (permanent backlog → overflows
+       ≈0.7/s × 200-sample events ≈ 140/s ≈ the 166/s shortfall ✓),
+       which is also why `wmfire` reads 0.
+     - **`wmfire=0`:** the library attaches `InterruptIn.rise()` —
+       rising edges only. A permanent backlog holds INT1 HIGH forever,
+       so no edges occur even though the level-gated drain keeps
+       working; the count returns once the FIFO dips below the
+       watermark between drains. The new `wmedge=` heartbeat field
+       counts GPIO level transitions directly (independent of the IRQ
+       path) to prove the same thing from the other side.
+     - **`dropped=16`:** exactly one batch, once. `runDrainProbe()`
+       delivers its measured batch *after* that pass's pop loop already
+       emptied the ring, so the NEXT pass pushed its full 32-batch
+       allowance (512) onto the 16-sample residue → 528 > 512 → 16
+       pushes dropped the oldest 16 samples. Steady state never
+       repeats it (every pass starts from an empty ring), hence
+       `dropped` stable.
+     - **Fixes:** `kMaxBatchesPerPass` 32 → 8 — a pass now blocks
+       loop() ≤ ~87 ms (≤ ~40 ms at the wire-time target) instead of
+       ~333 ms, and ring overrun becomes structurally impossible
+       (8×16 = 128 + probe residue 16 = 144 ≪ 512; the pop loop
+       empties the ring unconditionally after every pass). The cap
+       never bought throughput: a load slower than the arrival period
+       caps rate no matter how many batches stack up. `applyTwi1Clock()`
+       now writes TWI1 FREQUENCY (K400) directly as well as
+       `setClock()` — mbed caches the rate and nrfx applies it at init,
+       so the probe's `twi=` readback proves which value is active.
+     - **Instrumentation (one flash localizes the remaining ~5 ms):**
+       `batchUs=<read>/<ext>` phase split (no arrival wait to time —
+       the read phase IS the load), SELF_CHECK `read=`/`ext=` for the
+       measured load, and `us96=` — a timed 96-byte twin read of the
+       same shape (`≈half` of the 192-byte read ⇒ per-byte transport
+       cost; `≈same` ⇒ a fixed per-read stall). Wire time at 400 kHz
+       for 194 byte-times is ≈4.4 ms, so `read≈10400` with
+       `us96≈half` points at the transport, with `us96≈read` at a
+       per-read stall, and a `twi=` readback ≠ `06680000` at the
+       clock (now hard-written).
+  **Expected after round 6: `SELF_CHECK_… read≈… ext≈… us96=…`
+  localizes the load overrun; if `read` lands ≈4.4–5.5 ms (or `twi=`
+  showed a non-K400 clock, now written directly), each drain cycle
+  becomes arrival-bound at 10 ms → `rate` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0, `dropped` stable, `wmedge`/`wmfire` non-zero
+  (≈2 per batch / ≈100 per s), `pass` high (passes return promptly) —
+  pending bench (not hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
