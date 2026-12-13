@@ -71,13 +71,23 @@ class TrackerImu : public BoschSensorClass {
     fastFrame_.data = fastData_;
     // Phase 1 — the I2C read. The read size is fixed BEFORE the read
     // (bmi2_read_fifo_data reads exactly fastFrame_.length bytes).
+    // Phase timing (round 6): everything between the two timestamps is
+    // bus/driver cost — there is no arrival wait in this function
+    // (poll() checks the INT1 GPIO level before calling it), so a
+    // read≈total heartbeat localizes any overrun to the transport.
     fastFrame_.length = kFifoReadBytes;
     if (dev_ == nullptr) {
       loadWhy_ = 1;
+      lastBatchReadUs_ = 0;
+      lastBatchExtractUs_ = 0;
       return 0;
     }
-    if (bmi2_read_fifo_data(&fastFrame_, dev_) != BMI2_OK) {
+    uint32_t tRead = micros();
+    int8_t readRslt = bmi2_read_fifo_data(&fastFrame_, dev_);
+    lastBatchReadUs_ = micros() - tRead;
+    if (readRslt != BMI2_OK) {
       loadWhy_ = 2;
+      lastBatchExtractUs_ = 0;
       return 0;
     }
     // Phase 2 — extract. THE ROUND-4 ROOT-CAUSE FIX:
@@ -96,6 +106,7 @@ class TrackerImu : public BoschSensorClass {
     // bytes are inside fastData_ (+6), so the extractor's boundary
     // reads can never go out of bounds.
     fastFrame_.length = kFifoReadBytes + 6;
+    uint32_t tExtract = micros();
     uint16_t n = ImuCapture::kDrainBatchPairs;
     bmi2_extract_accel(fastAccel_, &n, &fastFrame_, dev_);
     uint16_t ng = n;
@@ -113,9 +124,11 @@ class TrackerImu : public BoschSensorClass {
       n = uint16_t(ImuCapture::kDrainBatchPairs);
     }
     if (n == 0) {
+      lastBatchExtractUs_ = micros() - tExtract;
       loadWhy_ = 3;
       return 0;
     }
+    lastBatchExtractUs_ = micros() - tExtract;
     loadWhy_ = 0;
     fastRemaining_ = n;
     return int(n);
@@ -123,6 +136,38 @@ class TrackerImu : public BoschSensorClass {
 
   // Failure step of the last loadWatermarkBatch() (0 = success).
   int lastLoadWhy() const { return loadWhy_; }
+  // Phase split of the last loadWatermarkBatch() (see loadWatermarkBatch).
+  uint32_t lastBatchReadUs() const { return lastBatchReadUs_; }
+  uint32_t lastBatchExtractUs() const { return lastBatchExtractUs_; }
+
+  // Probe-only timing discriminator (round 6): one stock-shaped 96-byte
+  // FIFO read — same transport as loadWatermarkBatch, half the bytes,
+  // +6 frame tail kept — timed and extracted into the fast buffers.
+  // Returns the pair count (>0 on success, delivered by the caller via
+  // popFastPair exactly like a normal batch; probe data is never lost)
+  // and writes the read-phase time to *readUs. us96 ≈ half of the
+  // 192-byte batchUs ⇒ per-byte transport cost; us96 ≈ batchUs ⇒ a
+  // fixed per-read stall.
+  int loadHalfBatch(uint32_t* readUs) {
+    *readUs = 0;
+    if (dev_ == nullptr) return 0;
+    fastFrame_.data = fastData_;
+    fastFrame_.length = kFifoReadBytes / 2;  // 96 B = 8 pairs, tick-aligned
+    uint32_t t0 = micros();
+    int8_t rslt = bmi2_read_fifo_data(&fastFrame_, dev_);
+    *readUs = micros() - t0;
+    if (rslt != BMI2_OK) return 0;
+    fastFrame_.length = kFifoReadBytes / 2 + 6;  // +6 frame tail
+    uint16_t n = 8;
+    bmi2_extract_accel(fastAccel_, &n, &fastFrame_, dev_);
+    uint16_t ng = n;
+    bmi2_extract_gyro(fastGyro_, &ng, &fastFrame_, dev_);
+    if (ng < n) n = ng;
+    if (n > 8) n = 8;
+    if (n == 0) return 0;
+    fastRemaining_ = n;
+    return int(n);
+  }
 
   bool hasFastBatch() const { return fastRemaining_ != 0; }
 
@@ -204,6 +249,8 @@ class TrackerImu : public BoschSensorClass {
   bmi2_sens_axes_data fastGyro_[ImuCapture::kDrainBatchPairs];
   uint16_t fastRemaining_ = 0;
   uint8_t loadWhy_ = 0;  // last loadWatermarkBatch failure step
+  uint32_t lastBatchReadUs_ = 0;     // phase 1 (I2C read) of the last load
+  uint32_t lastBatchExtractUs_ = 0;  // phase 2 (extract) of the last load
 };
 
 TrackerImu imu;
@@ -234,6 +281,18 @@ constexpr uint32_t kLossEventSamples = 200;
 // The BMI270 is specified up to 400 kHz, where the same load takes ~2.5 ms
 // of wire time (the boot self-check prints the measured load time).
 constexpr uint32_t kI2CClockHz = 400000;
+static_assert(kI2CClockHz == 400000, "applyTwi1Clock encodes K400");
+
+// Applies the drain clock to Wire1 (TWI1). mbed's setClock() caches the
+// rate in the driver object — nrfx writes TWI FREQUENCY at init — so the
+// register is written directly as well; the boot probe's twi= readback
+// (TWI1 FREQUENCY @0x40004524) proves which value is actually active.
+// K400 = 0x06680000 (nrf52840_bitfields.h); the BMI270 is specified to
+// 400 kHz.
+void applyTwi1Clock() {
+  Wire1.setClock(kI2CClockHz);
+  *(volatile uint32_t*)0x40004524UL = 0x06680000UL;
+}
 
 // Batch-load budget for the boot self-check: one drain batch of
 // kDrainBatchPairs pairs must load within the time kDrainBatchPairs pairs
@@ -269,7 +328,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // Must follow imu.begin(): the library's begin() calls Wire.begin(),
     // which recreates the mbed I2C object and would reset any clock set
     // before it.
-    Wire1.setClock(kI2CClockHz);
+    applyTwi1Clock();
     imu.onInterrupt(onWatermarkInterrupt);
     imu.setContinuousMode();  // FIFO accel+gyro, watermark on INT1
     // Re-assert the clock after the library's last I2C configuration
@@ -277,7 +336,7 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // watermark to the drain batch: with INT1 (non-latched FWM) as the
     // level gate, pin-high guarantees kDrainBatchPairs pairs are present
     // and one register read loads them all.
-    Wire1.setClock(kI2CClockHz);
+    applyTwi1Clock();
     // NOTE: the watermark is raised to the drain batch (16 pairs / 192 B)
     // by runDrainProbe() — which the sketch runs only AFTER the first
     // heartbeat — so the first heartbeats run on the stock 96-byte
@@ -350,7 +409,7 @@ void ImuCapture::runDrainProbe() {
       // last bus operation before re-measuring.
       Wire1.end();
       Wire1.begin();
-      Wire1.setClock(kI2CClockHz);
+      applyTwi1Clock();
     }
     pinGateOk_ = measured;
     // Phase line: survived the pin wait + load attempts (or timed out).
@@ -380,6 +439,20 @@ void ImuCapture::runDrainProbe() {
     // Phase line: survived the register read-backs (values follow in the
     // SELF_CHECK line below).
     Serial.println("PROBE regs");
+    // Timing discriminator (round 6): a 96-byte read of the same shape
+    // as the 192-byte drain batch, timed on the same bus right after it.
+    // Delivered below like every other probe batch (never lost).
+    uint32_t us96 = 0;
+    if (measured) {
+      int half = imu.loadHalfBatch(&us96);
+      if (half > 0) {
+        pendingInBatch_ = half;
+        poppedInBatch_ = 0;
+        batchPairs_ = half;
+        batchDrainMs_ = millis();
+        popPendingBatch();
+      }
+    }
     if (!pinGateOk_ && imu.dev() != nullptr) {
       // Pin gate unusable: restore the stock watermark so the library
       // available() fallback keeps its full visibility.
@@ -397,6 +470,14 @@ void ImuCapture::runDrainProbe() {
     Serial.print(finalUs);
     Serial.print(" tries=");
     Serial.print(tries);
+    // Phase split of the measured 192-byte load (there is no arrival
+    // wait to time — see loadWatermarkBatch) + the 96-byte twin.
+    Serial.print(" read=");
+    Serial.print(imu.lastBatchReadUs());
+    Serial.print(" ext=");
+    Serial.print(imu.lastBatchExtractUs());
+    Serial.print(" us96=");
+    Serial.print(us96);
     // pin-seen/pin-level/failure-step: pinseen=1+why=0 = gate proved;
     // pinseen=0 = INT1 never rose (mapping/pin/gpio side); pinseen=1 with
     // why=1..3 = pin rose but the load failed at that step.
@@ -432,14 +513,26 @@ void ImuCapture::poll() {
   watermarkFired = false;
   lastPollMs_ = nowMs;
 
-  // Bulk drain: keep loading and popping drain batches until the FIFO is
-  // below the watermark (or the per-pass bound is hit). Taking ONE batch
-  // per pass made throughput follow loop-pass latency (bench: ~280
-  // samples/s), and the library available() gate cost three register
-  // reads — six I2C transactions, ~9.8 ms — per batch, both far over the
-  // batch budget at 1600 Hz paired. The fast path loads a batch with ONE
-  // register read (2 transactions) while INT1 is high; available() stays
-  // as the fallback when the pin gate was not verified at boot.
+  // INT1 level-transition counter (heartbeat wmedge), sampled once per
+  // poll. 0 transitions = the pin never changed level — a permanent
+  // FIFO backlog holds it high across whole passes, which is also why
+  // the library's rising-edge IRQ count (wmfire) reads 0 while the
+  // drain itself (level-gated) keeps working.
+  bool level = imu.watermarkLevel();
+  if (levelSeen_ && level != lastLevel_) levelEdges_++;
+  lastLevel_ = level;
+  levelSeen_ = true;
+
+  // Bulk drain: keep loading and popping drain batches while INT1 is
+  // high (data available NOW — poll() never waits for an arrival),
+  // bounded by kMaxBatchesPerPass so a pass returns to loop() promptly
+  // (BLE/tx/pops run between passes) instead of monopolizing it for
+  // hundreds of ms. History: one batch per pass once followed loop-pass
+  // latency (~280 samples/s) and the library available() gate cost three
+  // register reads (~9.8 ms) per batch — both far over the batch budget
+  // — so batches repeat within a pass while data is available; the
+  // library available() stays as the fallback when the pin gate was not
+  // verified at boot. The consumer pops the ring right after this loop.
   for (int batches = 0; batches < kMaxBatchesPerPass; batches++) {
     if (pendingInBatch_ == 0) {
       int batch = 0;
@@ -573,3 +666,7 @@ size_t ImuCapture::available() const {
 }
 
 uint32_t ImuCapture::watermarkIrqCount() const { return watermarkIrqs; }
+uint32_t ImuCapture::lastBatchReadUs() const { return imu.lastBatchReadUs(); }
+uint32_t ImuCapture::lastBatchExtractUs() const {
+  return imu.lastBatchExtractUs();
+}

@@ -315,9 +315,12 @@ void loop() {
     Serial.print(" txStalls=");
     Serial.print(bleService.txStalls());
     // Drain-path observability (round 3): which path loaded batches since
-    // the last heartbeat, how long the last load took (bus-clock probe:
-    // ~5500 = 400 kHz, ~19000 = 100 kHz), loop cadence (pass period =
-    // 5000/pass ms), and the boot pin-gate state.
+    // the last heartbeat, how long the last load took and where that
+    // time went (batchUs=<read>/<ext>: phase 1 = bmi2_read_fifo_data's
+    // I2C read + config read + 450 µs APS delay, phase 2 = extractors +
+    // pairing; NO arrival wait exists in the load — a read-dominated
+    // split localizes any overrun to the transport), loop cadence (pass
+    // period = 5000/pass ms), and the boot pin-gate state.
     static uint32_t prevFastLoads = 0;
     static uint32_t prevFbLoads = 0;
     static uint32_t prevFailLoads = 0;
@@ -329,7 +332,9 @@ void loop() {
     Serial.print("/");
     Serial.print(imuCapture.failedFastLoads() - prevFailLoads);
     Serial.print(" batchUs=");
-    Serial.print(imuCapture.lastBatchLoadUs());
+    Serial.print(imuCapture.lastBatchReadUs());
+    Serial.print("/");
+    Serial.print(imuCapture.lastBatchExtractUs());
     Serial.print(" pass=");
     Serial.print(loopPasses - prevLoopPasses);
     Serial.print(" pin=");
@@ -338,6 +343,14 @@ void loop() {
     Serial.print(" wmfire=");
     Serial.print(imuCapture.watermarkIrqCount() - prevWatermarkIrqs);
     prevWatermarkIrqs = imuCapture.watermarkIrqCount();
+    // INT1 GPIO level transitions (independent of the IRQ path): 0 = the
+    // pin never changed level (permanent backlog holds it high — the
+    // reason wmfire reads 0); ≈2 per drain batch once the FIFO dips
+    // below the watermark between drains.
+    static uint32_t prevLevelEdges = 0;
+    Serial.print(" wmedge=");
+    Serial.print(imuCapture.watermarkLevelEdges() - prevLevelEdges);
+    prevLevelEdges = imuCapture.watermarkLevelEdges();
     prevFastLoads = imuCapture.fastBatchLoads();
     prevFbLoads = imuCapture.fallbackLoads();
     prevFailLoads = imuCapture.failedFastLoads();
