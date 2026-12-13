@@ -47,6 +47,10 @@ uint32_t gTxnDelayUs = 0;     // driver delay inside the load (APS wait)
 
 int8_t timedBmi2Read(uint8_t reg, uint8_t* data, uint32_t len,
                      void* intf) {
+  // Belt (round 8): never call through a null chain — an uncaptured
+  // original degrades to a COM error (loads fail → proven fallback
+  // path → degraded fields) instead of a HardFault.
+  if (gBmi2Read == nullptr) return BMI2_E_COM_FAIL;
   uint32_t t0 = micros();
   int8_t rslt = gBmi2Read(reg, data, len, intf);
   uint32_t dt = micros() - t0;
@@ -59,22 +63,41 @@ int8_t timedBmi2Read(uint8_t reg, uint8_t* data, uint32_t len,
 }
 
 void timedBmi2Delay(uint32_t period, void* intf) {
+  // Belt (round 8): skip the wait rather than fault — a missing delay
+  // costs timing accuracy, never the board.
+  if (gBmi2Delay == nullptr) return;
   uint32_t t0 = micros();
   gBmi2Delay(period, intf);
   gTxnDelayUs += micros() - t0;
 }
 
-// Installs the timing wrappers on a bmi2_dev (idempotent: the originals
-// are captured on first use, so repeated installs keep chaining to the
-// library functions, never to the wrappers themselves).
-void installTransactionTimers(struct bmi2_dev* dev) {
+// Installs the timing wrappers on a bmi2_dev; returns true when they
+// are active. Defensive capture (round 8, after the round-7 crash):
+//   - only STOCK pointers are captured — chaining to our own wrapper
+//     would recurse until the stack dies — so a half-installed state is
+//     never "repaired" by capturing ourselves;
+//   - if any chain pointer cannot be captured, the install is SKIPPED
+//     entirely and the stock pointers stay in place (timing fields read
+//     0, firmware keeps running);
+//   - idempotent: a re-install of an already-wrapped dev just reports
+//     the existing chain state.
+// Failure here is a degraded field, never death.
+bool installTransactionTimers(struct bmi2_dev* dev) {
   if (dev == nullptr || dev->read == nullptr || dev->delay_us == nullptr) {
-    return;
+    return false;
+  }
+  if (dev->read == timedBmi2Read && dev->delay_us == timedBmi2Delay) {
+    return gBmi2Read != nullptr && gBmi2Delay != nullptr;
+  }
+  if (dev->read == timedBmi2Read || dev->delay_us == timedBmi2Delay) {
+    return false;  // half-installed state we don't understand: touch nothing
   }
   if (gBmi2Read == nullptr) gBmi2Read = dev->read;
   if (gBmi2Delay == nullptr) gBmi2Delay = dev->delay_us;
+  if (gBmi2Read == nullptr || gBmi2Delay == nullptr) return false;
   dev->read = timedBmi2Read;
   dev->delay_us = timedBmi2Delay;
+  return true;
 }
 
 // The library's stock configure_sensor() runs at 100 Hz; this subclass
@@ -410,21 +433,15 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // level gate, pin-high guarantees kDrainBatchPairs pairs are present
     // and one register read loads them all.
     applyTwi1Clock();
-    // Round 7 (a): configure_sensor()'s bmi2_set_sensor_config ends by
-    // re-enabling advanced power save, and bmi2_read_fifo_data() then
-    // pays dev->delay_us(450) after EVERY FIFO read — ~450 us of a
-    // ~10.3 ms load waiting on an interface state that buys nothing at
-    // 1600 Hz streaming. Disable APS once at init (PWR_CONF bit0); the
-    // probe's SELF_CHECK aps= read-back proves it landed and tdelay=
-    // shows the delay drop to ~2 us.
-    if (imu.dev() != nullptr) {
-      bmi2_set_adv_power_save(BMI2_DISABLE, imu.dev());
-    }
-    // Round 7 (b): stamp every dev->read / dev->delay_us so the
-    // SELF_CHECK line can name each transaction inside
-    // bmi2_read_fifo_data (tdata/tdelay/tcfg) instead of leaving the
-    // ~4-5 ms remainder unattributed.
-    installTransactionTimers(imu.dev());
+    // ROUND 8 — NO instrumentation hooks in begin()! The round-7 build
+    // added bmi2_set_adv_power_save(BMI2_DISABLE) + the transaction-timer
+    // install here and crashed the board BEFORE the first serial line
+    // and before advertising (this function runs inside startSession(),
+    // between the boot prints and bleService.begin()). Both hooks moved
+    // into runDrainProbe() — strictly after heartbeat #1 — so setup(),
+    // advertising, and heartbeat #1 can never again be held hostage by
+    // instrumentation. This block is byte-identical to the round-6 build
+    // that ran on hardware (bench on 45e6b8da).
     // NOTE: the watermark is raised to the drain batch (16 pairs / 192 B)
     // by runDrainProbe() — which the sketch runs only AFTER the first
     // heartbeat — so the first heartbeats run on the stock 96-byte
@@ -453,6 +470,33 @@ void ImuCapture::runDrainProbe() {
   // the last line seen on the bench identifies the faulting step
   // (hardware bisect without reflashing different builds).
   Serial.println("PROBE start");
+  // Round 8: ALL round-7 instrumentation hooks live HERE — strictly
+  // AFTER heartbeat #1 (the sketch only calls this function on
+  // heartbeatCount==1), so setup(), advertising, and heartbeat #1 can
+  // never be held hostage by them. The round-7 build proved the cost of
+  // installing them in begin(): dead board before the first serial line.
+  // Both hooks degrade instead of dying: an APS failure is ignored (the
+  // 450 us driver delay stays and tdelay= names it), and the wrapper
+  // install either fully succeeds or leaves the stock pointers in place
+  // (tmr=off, tdata/tcfg/tdelay read 0). This phase line prints AFTER
+  // the hooks, so a fault inside them leaves "PROBE start" as the last
+  // line and a fault anywhere later leaves "PROBE hooks …" — one-line
+  // bisect without reflashing.
+  int8_t apsSetRslt = BMI2_E_COM_FAIL;
+  if (imu.dev() != nullptr) {
+    apsSetRslt = bmi2_set_adv_power_save(BMI2_DISABLE, imu.dev());
+  }
+  bool tmrInstalled = installTransactionTimers(imu.dev());
+  uint8_t aps = 0xFF;  // 0xFF = read-back unavailable (dev missing)
+  if (imu.dev() != nullptr) {
+    bmi2_get_adv_power_save(&aps, imu.dev());
+  }
+  Serial.print("PROBE hooks tmr=");
+  Serial.print(tmrInstalled ? "ok" : "off");
+  Serial.print(" apsrslt=");
+  Serial.print(int(apsSetRslt));  // int cast: int8_t would print as char
+  Serial.print(" aps=");
+  Serial.println(aps);
   int tries = 0;          // bus-repair attempts (0..1)
   bool measured = false;  // gate: at least one fast load succeeded
   bool pinSeen = false;   // did INT1 ever read high during the waits?
@@ -569,11 +613,10 @@ void ImuCapture::runDrainProbe() {
     }
     // Per-transaction diagnostics (round 7): tint/tlen time the FALLBACK
     // gate's two small reads (int_status / fifo_length) as a fixed-cost
-    // baseline for a tiny transaction; aps= reads back
-    // PWR_CONF.ADV_POWER_SAVE after the init-time disable (must be 0).
+    // baseline for a tiny transaction. (aps= was read back with the
+    // hooks above, before the measurement loop — see PROBE hooks.)
     uint32_t tintUs = 0;
     uint32_t tlenUs = 0;
-    uint8_t aps = 0xFF;
     if (imu.dev() != nullptr) {
       uint16_t intStatus = 0;
       uint32_t t0 = micros();
@@ -583,7 +626,6 @@ void ImuCapture::runDrainProbe() {
       t0 = micros();
       bmi2_get_fifo_length(&fifoLen, imu.dev());
       tlenUs = micros() - t0;
-      bmi2_get_adv_power_save(&aps, imu.dev());
     }
     // ONE gate, ONE verdict (round 7): OK/FAIL tracks exactly what pin=
     // reports — whether a fast load ever succeeded. Speed is the
