@@ -95,13 +95,14 @@ Flash (needs a Micro-B **USB data** cable — deferred until a board is
 available): `arduino-cli upload --fqbn arduino:mbed_nano:nano33ble
 firmware/recoil-tracker`, or open the sketch in Arduino IDE 2 and upload to
 *Arduino Nano 33 BLE*. Serial monitor at 115200 baud shows the boot
-self-check (`SELF_CHECK_OK empty-list 4f53cda1…` and
-`SELF_CHECK_OK drain-batch-us=… tries=… pinseen=… pinlvl=… why=…
-wmreg=… mapreg=… ioreg=… twi=…` — the drain-path batch-load timing,
-clock-repair attempts, INT1 pin-gate evidence, fast-path register
-read-backs, and TWI FREQUENCY register
-readback), session events, and a
-5-second heartbeat. Throughput is visible directly: `rate=` is the number
+self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
+5-second heartbeat. The **drain probe runs only AFTER the first
+heartbeat** (round-5 hardening) and prints its phase lines —
+`PROBE start` → `PROBE wait pinseen=… why=…` → `PROBE regs` →
+`SELF_CHECK_OK|FAIL drain-batch-us=… tries=… pinseen=… pinlvl=… why=…
+wmreg=… mapreg=… ioreg=… twi=…` — so the last line seen always
+pinpoints the step a probe fault would have hit, and heartbeat #1 is
+printed no matter what the probe does. Throughput is visible directly: `rate=` is the number
 of samples drained since the previous heartbeat — **~8000 at the 1600 Hz
 capture rate** (a flat `rate` far below that means the drain path is
 starving; the old `drained` field was a per-loop-pass count and could not
@@ -120,8 +121,9 @@ legend: **≈5000–5600 = fast 192 B load @400 kHz; ≈4400 = fallback full
 `available()` @400 kHz (96 B + FIFO_CONFIG read + 4×450 µs APS delays);
 ≲700 = int_status-only buffered read; >10000 = 100 kHz-class wire
 time**), `pass=<n>` (loop passes since the last heartbeat → avg pass
-period = 5000/pass ms), `pin=<ok|fail>` (the boot INT1 level-gate
-state), and `wmfire=<n>` (watermark interrupt assertions since the last
+period = 5000/pass ms), `pin=<ok|fail>` (the INT1 level gate — reads
+`fail` until the post-heartbeat probe has run, `ok` after it passes), and
+`wmfire=<n>` (watermark interrupt assertions since the last
 heartbeat ≈100/s in steady state — proves FWM→INT1 + pin + GPIOTE
 live).
 
@@ -134,7 +136,7 @@ live).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, four rounds):**
+- **Drain (bulk path — gap report P0-3 fix, five rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -227,6 +229,40 @@ live).
   `fifoOverflows` ≈ 0, `drain=<N>/0/0`, `pin=ok`, `wmfire` ≈ 500 per
   5 s, `batchUs` ≈ 5000–5600, `pass` ≈ 2000+ — pending bench (not
   hardware-verified).**
+  5. **Round 5 (round-4 flash crashed the board):** the round-4 image
+     produced *zero* serial output and did not advertise — a fault/hang
+     before the first heartbeat. A static bounds audit found **no**
+     out-of-bounds in the new paths (the extract stride is decided by
+     `frame = data_enable>>8 = 0xC0 = GYR_ACC_FRM` → both unpackers
+     advance 12 bytes; `data_read_length = input × 12` bounds writes to
+     16; the `+6` tail's max access is index 197 < the 198-byte
+     `fastData_`), so the fix is structural + instrumented:
+     - **`runDrainProbe()` moved out of `begin()`** and called by the
+       sketch only **after the first heartbeat**: `setup()` always
+       completes (advertising + heartbeat #1 can never be held
+       hostage), the probe prints with the port already open, and any
+       failure degrades to the proven `available()` fallback
+       (`pin=fail`, ~742/s) instead of a dead board. The watermark
+       stays at the stock 96 B until the probe runs — heartbeats #1
+       therefore show `pin=fail` + `drain=0/N/0` by design; after a
+       successful probe they flip to `pin=ok` + fast-dominated `drain`.
+     - **Phase lines before every possibly-faulting step**
+       (`PROBE start` / `PROBE wait` / `PROBE regs` / `SELF_CHECK…`):
+       the last line visible on the next flash names the faulting step
+       — hardware bisect without reflashing variants.
+     - **Hard clamp** of the extracted pair count to
+       `kDrainBatchPairs` (bounds by construction).
+     - **New host suite `firmware/host-tests/fifo_boundary_test.cpp`**
+       (wired into CI) runs the REAL Bosch `bmi2.c` extractor against a
+       canary-guarded byte-exact replica of `fastData_`: pins
+       `read % 12 == 0`, reproduces the old contract's
+       `BMI2_W_FIFO_EMPTY` + `n = 15` (the round-4 regression), proves
+       the `+6` tail yields 16/16 pairs with a matching gyro count,
+       and proves **no OOB write** (canaries intact) under both
+       contracts.
+  **Expected after round 5: `SELF_CHECK_OK drain-batch-us=…` after
+  heartbeat #1, then `pin=ok`, `drain=<N>/0/0`, `rate=` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0 — pending bench (not hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
