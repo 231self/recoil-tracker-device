@@ -99,11 +99,20 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE wait pinseen=… why=…` → `PROBE regs` →
-`SELF_CHECK_OK|FAIL drain-batch-us=… tries=… read=… ext=… us96=…
+`SELF_CHECK_OK|FAIL drain-batch-us=… keepup=… tries=… samples=…
+aps=… read=… ext=… tdata=… tcfg=… tdelay=… tint=… tlen=… us96=…
 pinseen=… pinlvl=… why=…
-wmreg=… mapreg=… ioreg=… twi=…` — `read`/`ext` split the measured
-192-byte load into I2C-read vs extract phases, `us96` is a timed
-96-byte twin read (per-byte vs fixed-stall discriminator) — so the
+wmreg=… mapreg=… ioreg=… twi=…` — **one gate, one verdict** (round 7):
+OK/FAIL tracks only whether a fast load ever succeeded — exactly what
+`pin=` reports — while `keepup=ok|slow` is the advisory speed verdict
+(best load vs 9000 µs, a 10 % margin under the 10 ms arrival period).
+`drain-batch-us` is the fastest of up to `samples=3` probe loads;
+`read`/`ext` split it into I2C-read vs extract phases and
+`tdata`/`tcfg`/`tdelay` name the two I2C transactions + the driver's
+APS delay inside that read (they sum to `read`); `tint`/`tlen` time the
+fallback gate's small reads as a fixed-cost baseline; `aps` is the
+PWR_CONF.ADV_POWER_SAVE read-back (0 after the init-time disable);
+`us96` is a timed 96-byte twin read — so the
 last line seen always
 pinpoints the step a probe fault would have hit, and heartbeat #1 is
 printed no matter what the probe does. Throughput is visible directly: `rate=` is the number
@@ -147,7 +156,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, six rounds):**
+- **Drain (bulk path — gap report P0-3 fix, seven rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -335,6 +344,64 @@ watermark between drains).
   `fifoOverflows` ≈ 0, `dropped` stable, `wmedge`/`wmfire` non-zero
   (≈2 per batch / ≈100 per s), `pass` high (passes return promptly) —
   pending bench (not hardware-verified).**
+  7. **Round 7 (the load-time remainder gets a name):** the round-6
+     bench read `SELF_CHECK_FAIL drain-batch-us=10455 tries=1
+     read=10298 ext=128 us96=3704 pinseen=1 pinlvl=1 why=0 wmreg=C0
+     mapreg=2 ioreg=0 twi=6680000/6680000` and a later heartbeat
+     `pin=ok drain=426/0/0 batchUs=10294/157 pass=53–55
+     rate=6824→7040/5s` (1365–1408/s ≈ 88 %), `fifoOverflows≈0.8/s`:
+     - **Proven on hardware:** `twi=06680000` = K400 active (round-6's
+       direct register write landed); `pass=55/5s` (was 13) = the
+       8-batch cap works; and `read=10298` vs the 10000 µs arrival
+       period of 16 pairs is the ONLY remaining limiter — while a load
+       ≥ 10 ms the ceiling is < 1600 pairs/s no matter what the
+       scheduling does.
+     - **(a) Advanced power save disabled at init:**
+       `configure_sensor()`'s `bmi2_set_sensor_config` ends by
+       re-enabling APS, so `bmi2_read_fifo_data` paid
+       `dev->delay_us(450)` after every FIFO read — ~450 µs of the
+       10.3 ms load. `ImuCapture::begin()` now calls
+       `bmi2_set_adv_power_save(BMI2_DISABLE)` after the last config
+       write; the probe reads PWR_CONF back as `aps=` (expected 0)
+       and `tdelay=` shows the delay drop (before: the 450 µs inside
+       `read=10298`; after: ~2 µs — **pending bench**, expected
+       ≈ −450 µs on `drain-batch-us`).
+     - **(b) Per-transaction timing:** `dev->read`/`dev->delay_us` are
+       wrapped (chained to the library originals, installed once at
+       init; four `micros()` calls per transaction) so the SELF_CHECK
+       line names every µs inside the load: `tdata` (the 192 B
+       FIFO_DATA transaction), `tdelay` (driver APS delay), `tcfg`
+       (the 2 B FIFO_CONFIG read) — they sum to `read=` — plus
+       `tint`/`tlen`, the fallback gate's `int_status`/`fifo_length`
+       small reads as a fixed-cost baseline (the FAST path performs
+       neither — it is exactly two transactions + one delay; round 7
+       corrects the earlier 3-transaction model). The next bench's
+       split names the remainder: `tdata` ≈ 9.8 ms ⇒ per-byte
+       transport cost (→ polled TWIM-EasyDMA read); `tdata` ≈ 4.4 ms
+       with a large `tcfg` ⇒ fixed per-transaction overhead (→ cache
+       the config read, which never changes mid-session).
+     - **(c) Deterministic verdict (the round-6 flap):** the probe
+       collected one sample whose 10455 µs missed the budget →
+       `SELF_CHECK_FAIL`, yet the same run opened the gate →
+       `pin=ok` later: one gate, two verdicts. Now the probe collects
+       up to `samples=3` successful loads and reports the FASTEST as
+       `drain-batch-us` (contention only inflates a sample, so min =
+       cleanest transport cost); the gate opens on the FIRST success
+       (a slow load must never disable the fast path — it still beats
+       the ~742/s fallback by ~2x); one bus repair, only while zero
+       loads succeeded. `SELF_CHECK_OK|FAIL` tracks ONLY the gate —
+       identically to `pin=` — and speed is the advisory
+       `keepup=ok|slow` against `kBatchKeepUpUs = 9000` µs (10 % under
+       the arrival period, leaving loop-overhead headroom). OK/FAIL
+       and `pin=` can no longer disagree.
+  **Expected after round 7: `aps=0` and `tdelay≈2` (the 450 µs APS
+  wait is gone), `tdata`/`tcfg`/`tint`/`tlen` naming the remainder
+  against wire-time expectations (192 B @400 kHz ≈ 4.4 ms), and one
+  consistent verdict (`SELF_CHECK_OK` ⟺ `pin=ok`, `keepup=` the speed
+  call). If the named load lands < 7 ms, a 16-pair cycle fits the
+  10 ms arrival period with margin → `rate` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0 at rest, `dropped` stable — pending bench (not
+  hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
