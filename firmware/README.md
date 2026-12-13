@@ -99,6 +99,9 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE hooks tmr=… apsrslt=… aps=…` →
+`PROBE i2cmap bind=Wire1 sda=… scl=… sdn=0x… scln=0x… active=…` →
+`PROBE i2cmap0 pscl=0x… psda=0x… en=… fr=0x…` →
+`PROBE i2cmap1 pscl=0x… psda=0x… en=… fr=0x…` →
 `PROBE twim=… id=…` → `PROBE twimdbg en=… ev0=… evsw=… pscl=…
 psda=… addr=… rmax=… shts=… evA=… amtA=… toA=… tamt=… errsrc=…
 evA2=… tamt2=… slow=… evB=… amtB=… toB=… mode=…` →
@@ -165,7 +168,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, eleven rounds):**
+- **Drain (bulk path — gap report P0-3 fix, twelve rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -658,6 +661,100 @@ watermark between drains).
   teardown design. `SELF_CHECK_… pfix=on pfall=0 tdata≈4500–5500,
   drain-batch-us≈5500–6500 keepup=ok` → `rate` ≈ 8000 per 5 s,
   `fifoOverflows` ≈ 0 — pending bench (not hardware-verified).**
+  12. **Round 12 (instance identification — the TWIM saga's root
+      cause):** the round-11 money line named it — `pscl=FFFFFFFF
+      psda=FFFFFFFF` = PSEL reset/Disconnected (CONNECT bit31 = 1 per
+      `nrf52840_bitfields.h`: CONNECT_Disconnected=1) = **the pins were
+      NEVER configured on the block this code drove.** Evidence that
+      the wire lives on **TWI0 (0x40003000)**, not TWI1 (0x40004000):
+      1. **TWI1.PSEL.SCL/SDA = 0xFFFFFFFF** — mbed's nrfx_twi writes
+         PSEL at init, so Wire1 is not bound to TWI1;
+      2. **TWI0.FREQUENCY (0x40003524) reads K400** and the only writer
+         capable of putting K400 there is the Wire1.setClock path (our
+         direct write always targeted 0x40004524 = TWI1);
+      3. **the variant binds Wire1 to P0.14/P0.15** —
+         pins_arduino.h `PIN_WIRE_SDA1=30/SCL1=31` →
+         `g_APinDescription[30]=P0_14 "SDA2"`, `[31]=P0_15 "SCL2"`,
+         PinNames.h `I2C_SDA1 = p14` — and the instance assignment is
+         mbed's runtime pinmap (`pin_instance_i2c`; the shipped
+         PinMap_I2C tables are weak/empty, so runtime registration
+         order picks the instance) — rounds 9-11 then proved by PSEL
+         which instance was actually configured.
+      **This explains ALL prior TWIM evidence at once:** rounds 9-11
+      configured/transferred on a pinless, unused block → `id=0`
+      (validation ran where no pins exist), `evA=4 toA=1 tamt=0`
+      (TXSTARTED fires in the peripheral's state machine, nothing
+      drives SCL/SDA, LASTTX never comes, no NACK because there is no
+      bus). `rmax=1` eliminated round-11's hypothesis (ii); `addr=68`
+      was correct-but-on-the-wrong-block. Note `shts=0x1080` actually
+      **matches** the written value (bit7 = LASTTX_STARTRX, bit12 =
+      LASTRX_STOP per nrf52840_bitfields.h) — the "expected 0x006"
+      reading was a bit-position misread; the SHORTS write itself
+      landed.
+      - **Retarget:** a SINGLE named constant `kTwiBase = 0x40003000`
+        (static_assert against the MDK's `NRF_TWIM0_BASE`) now derives
+        everything — `twimBurstRead`, the ENABLE switch, teardown, and
+        `applyTwiClock`'s direct FREQUENCY write — and the NVIC line
+        follows the instance (IRQ3 `SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0`;
+        rounds 9-11 masked IRQ4, which belongs to the pinless TWI1 and
+        never touched the stock path).
+      - **`PROBE i2cmap` (three lines, printed BEFORE the transfer
+        attempt — phase-line discipline):** raw PSEL.SCL/SDA, ENABLE and
+        FREQUENCY from BOTH bases + the variant's authoritative PinName
+        for the Wire1 pins + an `active=` classification (CONNECT bit).
+        Expected: `t0` = small pin values with CONNECT=0 (low5 bits
+        15/14 for P0.15 SCL / P0.14 SDA), `t0en=5`, `t0fr=0x6680000`;
+        `t1pscl/t1psda=0xFFFFFFFF`, `t1en=5` (round 9-11 teardown
+        residue on the pinless block — no pins, no transfers),
+        `t1fr=0x6680000` (our own historical write to 0x40004524, read
+        back by ourselves). If the dump ever disagrees with kTwiBase,
+        the chip-id gate still protects the FIFO (a wrong block
+        degrades to the proven `id=0` refusal).
+      - **Round-12 hardening for the ACTIVE block:** a failed transfer
+        now issues `TASKS_STOP` + a bounded 2 ms wait BEFORE teardown —
+        round-10 had this (as shape B's first step) and round-11
+        dropped it with shape B; without it the ENABLE=5 mode switch
+        could land mid-transfer on the live bus.
+      - **Corrected history (`applyTwiClock`):** rounds 6-11's claim
+        that "mbed's setClock only caches the rate, so we write the
+        register directly" was wrong on both halves — setClock DOES
+        reach the hardware (TWI0.FREQUENCY = K400 proves it; the ~5 ms
+        192-B read proves the wire was never at the nrfx 100 kHz init
+        default), and the direct write targeted TWI1 (a no-op for the
+        bus — round-6's `twi=6680000/6680000` showed BOTH bases at
+        K400 because TWI0's came from setClock and TWI1's from our own
+        write read back by ourselves). Renamed `applyTwiClock`; the
+        direct write now targets `kTwiBase+0x524` as redundant
+        hardening, confirmed by the probe's `twi=` readback.
+      - **SELF_CHECK-vs-heartbeat batchUs discrepancy:** no level-wait
+        exists in either number (poll() checks the INT1 GPIO level
+        BEFORE the timer starts — round-6 verified). They measure
+        different things: SELF_CHECK's `tdata`/`read`/`keepup` come
+        from the **fastest of the 3** probe samples, while the
+        heartbeat's `batchUs=<read>/<ext>` prints the **last** load's
+        phase-1/phase-2 — under BLE radio stalls (round-9's analysis:
+        radio windows add ~ms to multi-ms reads) last ≫ best is
+        expected (7386–11259 vs best ≈ 6200 read-phase). Same shape,
+        same fields — different sample, different phase slice.
+      - **tdata 9163→5083:** the stock-path code is byte-identical
+        between rounds 10 and 11 (the round-11 diff touched only
+        twimBurstRead/validation/fastData_ alignment — all on the
+        pinless TWI1 + IRQ4, provably disjoint from the stock path on
+        TWI0 + IRQ3), so the improvement is **radio-stall variance,
+        not a code side-effect** — corroborated by the 96-B
+        single-shot staying stable across builds (3827 → 3830) while
+        the 192-B best-of-3 moved 9163 → 5083: stall exposure scales
+        with the read window. No cheap "last 15%" lever hides in the
+        TWIM round-trips; the reliable path remains TWIM EasyDMA (byte
+        movement in hardware, immune to mid-read IRQ preemption).
+  **Expected after round 12: `PROBE i2cmap0 pscl=<small, CONNECT=0>
+  en=5 fr=0x6680000` and `PROBE i2cmap1 pscl=0xFFFFFFFF …`, then the
+  retargeted attempt on the RIGHT instance: `PROBE twim=on id=24` with
+  `pscl/psda` showing real pins, `rmax=1 addr=68 tamt=1 errsrc=0` →
+  `SELF_CHECK_… pfix=on pfall=0 tdata≈4500–5500, drain-batch-us≈5500–
+  6500, keepup=ok` → `rate` ≈ 8000 per 5 s, `fifoOverflows` ≈ 0 —
+  pending bench (not hardware-verified). If still `twim=off`, the
+  i2cmap + twimdbg fields name the next step.**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
