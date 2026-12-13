@@ -99,8 +99,9 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE hooks tmr=… apsrslt=… aps=…` →
-`PROBE twim=… id=…` → `PROBE twimdbg en=… ev0=… evsw=… evA=… amtA=…
-toA=… evB=… amtB=… toB=… mode=…` →
+`PROBE twim=… id=…` → `PROBE twimdbg en=… ev0=… evsw=… pscl=…
+psda=… addr=… rmax=… shts=… evA=… amtA=… toA=… tamt=… errsrc=…
+evA2=… tamt2=… slow=… evB=… amtB=… toB=… mode=…` →
 `PROBE wait pinseen=… why=…` → `PROBE regs` →
 `SELF_CHECK_OK|FAIL drain-batch-us=… keepup=… tries=… samples=…
 aps=… read=… ext=… tdata=… tcfg=… tdelay=… tint=… tlen=… us96=…
@@ -164,7 +165,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, ten rounds):**
+- **Drain (bulk path — gap report P0-3 fix, eleven rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -589,6 +590,74 @@ watermark between drains).
   `fifoOverflows` ≈ 0 — pending bench (not hardware-verified). If
   `PROBE twim=off` again, the twimdbg masks name the exact remaining
   link for round 11.**
+  11. **Round 11 (parent bisection: shape B killed the board; shape A
+      LASTTX debug):** four builds flashed against round 10:
+
+      | build | change vs round 10 | result |
+      |---|---|---|
+      | 2 (`37fc6b1f`) | none (full round 10, A+B) | **DEAD** — 0 lines, no advertising |
+      | 3 | chip-id validation call removed | BOOTS (10 lines) |
+      | 4 | `ENABLE=0` step removed (validation intact) | **DEAD** → ENABLE=0 innocent |
+      | 5 | shape B removed (0 + validation + A intact) | **BOOTS** + money line |
+
+      Money line (build 5):
+      `PROBE twimdbg en=6 ev0=0 evsw=0 evA=4 amtA=0 toA=1 evB=0
+      amtB=0 toB=0 mode=0`. Readings: (a) `en=6` — the ENABLE=0-first
+      switch takes; (b) `ev0=0 evsw=0` — no leftover events, the switch
+      raises none (round-10's hypothesis-1 fix verified); (c) **`evA=4`
+      = TXSTARTED only, `toA=1`** — shape A starts but LASTTX never
+      fires within 10 ms, and no ERROR bit means no NACK (the sensor
+      did not reject the address at the ACK level); (d) **shape B is
+      the killer** — every wait inside B is micros()-bounded, so the
+      wedge is below the software loops. B's only new operations vs the
+      surviving build 5: `TASKS_STOP` on A's never-stopped transfer, a
+      **second `STARTTX` and a `STARTRX` on an already-active TWIM state
+      machine**, and `ENABLE=5` mid-transfer at teardown — ranked:
+      second-STARTTX-on-active > STARTRX-on-active > STOP-on-stuck;
+      the aftermath (wedged bus/state machine meeting the next stock
+      I2C, or the undefined state at the mode switch) starves the board.
+      (The 0-lines-vs-t=5s-probe timing stays a harness-side anomaly —
+      builds 3/5 prove everything *before* the validation runs normally
+      — documented, not modeled.)
+      - **Shape B is out of the runtime path**, behind the compile-time
+        `kTwimAllowShapeB = false` (code kept, cited to this
+        bisection — unreachable in any flashed build). If a
+        stop-between shape is ever needed, the evidence-backed design
+        is **two separate transfers with a full teardown between
+        phases** — never touching an active state machine.
+      - **Shape A fixes (the evA=4 stall):** round 10 armed
+        TXD/RXD/ADDRESS *before* the ENABLE 0→6 switch and re-armed
+        only TXD after it — if the mode switch resets any channel
+        register, `RXD.MAXCNT=0` at STARTTX hangs the sequence exactly
+        as observed (started, byte never completes, no NACK). Now:
+        capture PSEL at entry, rewrite PSEL+ADDRESS+TXD+RXD inside the
+        **disabled window**, read everything back right after the
+        switch (`pscl/psda/addr/rmax` — `rmax` is read BEFORE the
+        re-arm: 0 ⇒ the switch wiped the RX channel ⇒ hypothesis (ii)
+        confirmed), then re-arm **both** TXD and RXD again after
+        `ENABLE=6`, immediately before STARTTX. Plus: **word-aligned
+        DMA buffers** (`regAddrWord`, `chipIdWord`, `fastData_` via
+        `alignas(4)`) — an unaligned TXD source the TWIM cannot fetch
+        produces exactly evA=4; and teardown now clears **ERRORSRC**
+        (write-1-to-clear) so a stale ANACK can never poison the next
+        stock transfer.
+      - **New evidence fields:** `shts` (SHORTS readback), `tamt`
+        (TXD.AMOUNT — 0 = the TX byte never completed → address-phase
+        stall; 1 = byte went out → event side), `errsrc`
+        (ANACK/DNACK/OVERRUN), `evA2/tamt2/slow` — a diagnostic-only
+        **100 ms extended window** after the primary timeout
+        (validation only, never upgrades `ok`): `slow=1` = the
+        transfer eventually completed (merely slow → next round widens
+        the timeout); `evA2` unchanged after +100 ms = truly stuck
+        (→ next round's two-phase redesign).
+  **Expected after round 11: `PROBE twim=on id=24` (mode=1) with
+  `rmax=1 addr=68 pscl/psda intact tamt=1 errsrc=0` — or, if still
+  `twim=off`, the new fields (rmax/tamt/errsrc/evA2/slow) name whether
+  the switch wiped config, the byte never moved, the sensor NACKed
+  silently, or the transfer is slow-vs-stuck → then the two-phase
+  teardown design. `SELF_CHECK_… pfix=on pfall=0 tdata≈4500–5500,
+  drain-batch-us≈5500–6500 keepup=ok` → `rate` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0 — pending bench (not hardware-verified).**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
