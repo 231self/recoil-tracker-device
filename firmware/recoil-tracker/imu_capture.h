@@ -51,6 +51,16 @@ class ImuCapture {
   // sessionStartMs anchors sample timestamps to the session clock.
   bool begin(uint32_t sessionStartMs);
 
+  // One-shot drain probe (SELF_CHECK line + phase lines). Deliberately
+  // NOT part of begin(): the sketch calls it only AFTER the first
+  // heartbeat, so setup() always completes (advertising + heartbeat #1
+  // are never held hostage by a probe fault) and the probe's evidence
+  // prints with the serial port already open. Raises the watermark to
+  // the drain batch, verifies the INT1 pin gate + one fast batch load,
+  // reads the config registers back, and degrades to the stock
+  // available() fallback (pin=fail) instead of ever killing the boot.
+  void runDrainProbe();
+
   // Drains the FIFO into the ring buffer. Call from loop() when the
   // watermark interrupt fired (or as a periodic fallback). Each call
   // empties the FIFO completely (bulk path — repeated drain batches within

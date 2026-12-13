@@ -345,6 +345,15 @@ void loop() {
     Serial.print(" imu=");
     Serial.println(imuCapture.hardwareOk() ? "ok" : "FAIL");
     rateAccum = 0;
+    // Drain probe AFTER the first heartbeat (see runDrainProbe): setup()
+    // and heartbeat #1 are never held hostage by a probe fault/hang, and
+    // the PROBE phase lines print with the serial port already open —
+    // the last line seen pinpoints any faulting step on hardware.
+    static uint32_t heartbeatCount = 0;
+    heartbeatCount++;
+    if (heartbeatCount == 1) {
+      imuCapture.runDrainProbe();
+    }
     bleService.setFifoOverflows(imuCapture.fifoOverflows());  // identity
     bleService.setDiscardedChunks(discardedChunks);           // identity
     bleService.setTxStalls(bleService.txStalls());            // identity

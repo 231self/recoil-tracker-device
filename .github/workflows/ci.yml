@@ -67,6 +67,22 @@ jobs:
             -o build/segmentation_test
           ./build/segmentation_test
 
+      - name: FIFO boundary test (host)
+        # Drain-batch buffer contract against the REAL Bosch extractor
+        # (bmi2.c): read size %12 == 0 (tick alignment), the old
+        # declared-length contract ends in the benign BMI2_W_FIFO_EMPTY
+        # warning (the round-4 pin=fail regression), the +6 frame tail
+        # recovers all 16 pairs with matching gyro count, and canary
+        # guards prove the extractor never writes past fastData_.
+        run: |
+          mkdir -p build
+          LIB="$HOME/Arduino/libraries/Arduino_BMI270_BMM150/src/utilities/BMI270-Sensor-API"
+          gcc -std=c99 -Wall -I"$LIB" -c "$LIB/bmi2.c" -o build/bmi2.o
+          g++ -std=c++11 -Wall -Wextra -Werror -I"$LIB" \
+            firmware/host-tests/fifo_boundary_test.cpp build/bmi2.o \
+            -o build/fifo_boundary_test
+          ./build/fifo_boundary_test
+
   renode-check:
     runs-on: ubuntu-latest
     steps:

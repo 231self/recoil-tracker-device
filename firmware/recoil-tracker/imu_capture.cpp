@@ -105,6 +105,13 @@ class TrackerImu : public BoschSensorClass {
     // reject the batch — take the common count instead (the old
     // "ng != n" check rejected it).
     if (ng < n) n = ng;
+    // Hard clamp: whatever the extractor reports, the batch can never
+    // exceed the buffers popFastPair() serves from (bounds insurance —
+    // the source-level audit proves ≤ kDrainBatchPairs, the clamp makes
+    // it true by construction).
+    if (n > uint16_t(ImuCapture::kDrainBatchPairs)) {
+      n = uint16_t(ImuCapture::kDrainBatchPairs);
+    }
     if (n == 0) {
       loadWhy_ = 3;
       return 0;
@@ -271,28 +278,38 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     // level gate, pin-high guarantees kDrainBatchPairs pairs are present
     // and one register read loads them all.
     Wire1.setClock(kI2CClockHz);
-    if (imu.dev() != nullptr) {
-      bmi2_set_fifo_wm(uint16_t(kDrainBatchPairs * (6 + 6)), imu.dev());
-    }
+    // NOTE: the watermark is raised to the drain batch (16 pairs / 192 B)
+    // by runDrainProbe() — which the sketch runs only AFTER the first
+    // heartbeat — so the first heartbeats run on the stock 96-byte
+    // watermark with the proven available() fallback: a probe fault must
+    // degrade the drain, never the boot.
     hwStarted_ = true;
   }
   hardwareOk_ = true;
 
-  // Boot self-check for the drain path (printed once, follows the
-  // SELF_CHECK_* boot-line convention). Times ONE batch load on the exact
-  // path poll() uses and delivers the batch, so the bench log shows the
-  // real load cost against the keep-up budget:
-  //   drain-batch-us <= 10000  -> drain can keep up with 1600 Hz
-  //   ~10000                 -> I2C still at its 100 kHz default
-  // If the INT1 level never rises (pin gate unusable), fall back to the
-  // library available() gate with the stock 96-byte watermark for the
-  // rest of the boot — no worse than the pre-fast-path behaviour.
-  if (!drainChecked_) {
-    drainChecked_ = true;
-    int tries = 0;
-    bool measured = false;
-    bool pinSeen = false;  // did INT1 ever read high during the waits?
-    uint32_t finalUs = 0;
+  // Boot self-check was moved to runDrainProbe(), which the sketch
+  // invokes after the FIRST heartbeat: setup() then always completes
+  // (advertising + heartbeat #1 can never be lost to a probe fault) and
+  // the probe prints its phase lines with the serial port open.
+  return true;
+}
+
+void ImuCapture::runDrainProbe() {
+  if (!hardwareOk_ || drainChecked_) return;
+  drainChecked_ = true;
+  // Raise the watermark to the drain batch so INT1's non-latched FWM
+  // level marks "a full batch is present" for the fast path.
+  if (imu.dev() != nullptr) {
+    bmi2_set_fifo_wm(uint16_t(kDrainBatchPairs * (6 + 6)), imu.dev());
+  }
+  // Phase lines: each prints BEFORE the work that could fault/hang, so
+  // the last line seen on the bench identifies the faulting step
+  // (hardware bisect without reflashing different builds).
+  Serial.println("PROBE start");
+  int tries = 0;
+  bool measured = false;
+  bool pinSeen = false;  // did INT1 ever read high during the waits?
+  uint32_t finalUs = 0;
     // Measure one fast batch load and deliver it. A load that misses the
     // keep-up budget (kBatchBudgetUs) means the bus is still at its
     // 100 kHz default — 192+2 byte-times is ≈19 ms on the wire there vs
@@ -336,6 +353,11 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
       Wire1.setClock(kI2CClockHz);
     }
     pinGateOk_ = measured;
+    // Phase line: survived the pin wait + load attempts (or timed out).
+    Serial.print("PROBE wait pinseen=");
+    Serial.print(pinSeen ? 1 : 0);
+    Serial.print(" why=");
+    Serial.println(measured ? 0 : (pinSeen ? imu.lastLoadWhy() : 1));
     // Register read-backs, taken BEFORE any watermark restore: prove the
     // fast-path configuration actually landed in the sensor instead of
     // guessing (round-4 evidence):
@@ -355,6 +377,9 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
       bmi2_get_regs(BMI2_INT_MAP_DATA_ADDR, &mapReg, 1, imu.dev());
       bmi2_get_regs(BMI2_INT1_IO_CTRL_ADDR, &ioCtrl, 1, imu.dev());
     }
+    // Phase line: survived the register read-backs (values follow in the
+    // SELF_CHECK line below).
+    Serial.println("PROBE regs");
     if (!pinGateOk_ && imu.dev() != nullptr) {
       // Pin gate unusable: restore the stock watermark so the library
       // available() fallback keeps its full visibility.
@@ -391,8 +416,6 @@ bool ImuCapture::begin(uint32_t sessionStartMs) {
     Serial.print(twi0Freq, HEX);
     Serial.print("/");
     Serial.println(twi1Freq, HEX);
-  }
-  return true;
 }
 
 void ImuCapture::poll() {
