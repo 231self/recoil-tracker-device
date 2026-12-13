@@ -1,0 +1,14 @@
+connected to Arduino; listening 240s — waiting for motion...
+  (stall recovery #1)
+  (stall recovery #2)
+chunk complete: 6438 bytes in 47.2s (stall recoveries: 2)
+JSON parses OK; keys: ['sessionId', 'chunkIndex', 'segments', 'recordCount', 'contentHash']
+schema order match: True
+recordCount 1 == segments 1: True
+sha256(segments) : a7a4d8f6f76fe09a04a6c6c6a8bf562fb6c2fd2c60583fd028f4af36f409002c
+device contentHash: a7a4d8f6f76fe09a04a6c6c6a8bf562fb6c2fd2c60583fd028f4af36f409002c
+HASH MATCH: True
+segment labels: ['unknown']
+seg0: s0 unknown 1647051->1647370 algo=1 rate=1600.0 accel_n=297
+counters: {"deviceId": "5ff4f3dc3191a643", "model": "Nano 33 BLE Sense Rev2", "firmware": "0.2.0-dev", "algorithmVersion": 1, "fifoOverflows": 13696, "discardedChunks": 0, "txStalls": 1}
+RESULT: ALL PASS
