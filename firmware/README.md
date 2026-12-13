@@ -99,7 +99,8 @@ self-check (`SELF_CHECK_OK empty-list 4f53cda1…`), session events, and a
 5-second heartbeat. The **drain probe runs only AFTER the first
 heartbeat** (round-5 hardening) and prints its phase lines —
 `PROBE start` → `PROBE hooks tmr=… apsrslt=… aps=…` →
-`PROBE twim=… id=…` →
+`PROBE twim=… id=…` → `PROBE twimdbg en=… ev0=… evsw=… evA=… amtA=…
+toA=… evB=… amtB=… toB=… mode=…` →
 `PROBE wait pinseen=… why=…` → `PROBE regs` →
 `SELF_CHECK_OK|FAIL drain-batch-us=… keepup=… tries=… samples=…
 aps=… read=… ext=… tdata=… tcfg=… tdelay=… tint=… tlen=… us96=…
@@ -163,7 +164,7 @@ watermark between drains).
   runs at 100 Hz, so the sketch subclasses it with a 1600 Hz config.
   Sensor init and interrupt arming run once per boot (the mbed interrupt
   thread cannot be restarted); session restarts only reset session state.
-- **Drain (bulk path — gap report P0-3 fix, nine rounds):**
+- **Drain (bulk path — gap report P0-3 fix, ten rounds):**
   `ImuCapture::poll()` **empties the FIFO completely on every call** —
   repeated drain batches within one pass, bounded by
   `kMaxBatchesPerPass` (32 × 16 pairs = one ring's worth) so a single
@@ -525,6 +526,69 @@ watermark between drains).
   drain-batch-us≈5500–6500 keepup=ok` → `rate` ≈ 8000 per 5 s,
   `fifoOverflows` ≈ 0 at rest, `dropped` stable — pending bench (not
   hardware-verified).**
+  10. **Round 10 (TWIM debug — id=0 named the broken link):** round-9
+      bench on `85f763c0`: boot OK (aps removal holds), `PROBE hooks
+      tmr=ok apsrslt=0 aps=1` (hardware PWR_CONF truth: APS enabled —
+      documented-as-accepted ✓), **`PROBE twim=off id=0`** (chip-id
+      validation read all-zeros → the gate refused → `pfix=off`, FIFO
+      stayed on the stock path — degrade-not-die held everywhere),
+      `tdata=8135 drain-batch-us=9549 keepup=slow pfall=0`, `pin=ok
+      drain=411/0/0`, `rate=6400–6584/5s` (~1300/s, 81 %),
+      `fifoOverflows≈0.7/s`.
+      - **Register-map evidence (both struct views parsed from
+        nrf52840.h):** ENABLE (0x500), PSEL.SCL/SDA (0x508/0x50C),
+        FREQUENCY (0x524), ADDRESS (0x588), SHORTS (0x200) and the
+        task/STOPPED/ERROR offsets are **identical** in `NRF_TWI_Type`
+        and `NRF_TWIM_Type` — the mode switch cannot lose pins, clock
+        or address (round-9's stock path kept working after teardown:
+        `drain=411/0/0` proves it). Only RXD/TXD differ (byte regs vs
+        EasyDMA PTR/MAXCNT/AMOUNT/LIST), which is why TXD/RXD are
+        re-armed per phase.
+      - **Defect 1 — event-clear order (hypothesis 1):** round 9
+        cleared events at ENTRY and *then* wrote ENABLE=6. If the
+        TWI→TWIM mode switch itself raises EVENTS_STOPPED, that event
+        lands AFTER the clear and the wait loop completes instantly
+        with RXD.AMOUNT=0 → `ok=false` → id=0. Fix: configure while
+        DISABLED (ENABLE=0 → ADDRESS/SHORTS/TXD/RXD), switch to 6,
+        **read ENABLE back (`en=`)**, snapshot **`evsw=`** (events
+        raised by the switch itself), then clear ALL events
+        immediately before TASKS_STARTTX.
+      - **Defect 2 — protocol shape (hypothesis 3):** the stock read
+        (`bmi2_i2c_read`) is START+regaddr+**STOP**+START+read+STOP
+        (`endTransmission(true)` then `requestFrom`); round 9 assumed
+        a repeated start (SHORTS LASTTX_STARTRX) — the standard
+        figure, but never proven on this board. Fix: **shape A** =
+        repeated start; on any failure **shape B** = the stock
+        stop-between sequence (LASTTX_STOP → STARTRX → LASTRX_STOP);
+        the validated shape is remembered (`gTwimShape`) so FIFO reads
+        only ever pay the working shape's timeout.
+      - **`PROBE twimdbg en= ev0= evsw= evA= amtA= toA= evB= amtB=
+        toB= mode=`** — printed AFTER the attempt; mask bits:
+        1=STOPPED 2=ERROR 4=TXSTARTED 8=RXSTARTED 16=LASTRX
+        32=LASTTX. Link-naming map: `en≠6` → the ENABLE switch didn't
+        take (hypothesis 2); `evsw` bit1 → switch-raised STOPPED
+        (defect 1); `evA=04 + toA=1` → STARTTX ran but the
+        LASTTX_STARTRX shortcut never fired; RX bits set but `amtA=0`
+        → ADDRESS/protocol mismatch; `mode=2` → repeated start
+        rejected, stop-between accepted (defect 2).
+      - **us96 anomaly explained:** build-C's us96=3827 was a
+        **single shot** while `drain-batch-us`/`tdata` are **min-of-3**
+        — under BLE radio stalls (round 9's own analysis: radio
+        windows add ~ms to multi-ms IRQ-driven reads) the two
+        methodologies are not comparable. The three tdata loads
+        measured *after* the TWIM attempt were normal (8135 ≈ 9163,
+        −11 % noise), refuting a lasting stock-path side effect of the
+        aps/TWIM changes. Round 10 measures us96 as **fastest of 3** —
+        same methodology as tdata — so the next pair is
+        apples-to-apples.
+  **Expected after round 10: `PROBE twim=on id=24` (mode=1 or mode=2
+  — whichever protocol the sensor accepts), `PROBE twimdbg en=6 …`
+  with RX-completed flags (RXSTARTED+LASTRX+STOPPED, amt=1),
+  `SELF_CHECK_… pfix=on pfall=0 tdata≈4500–5500,
+  drain-batch-us≈5500–6500 keepup=ok` → `rate` ≈ 8000 per 5 s,
+  `fifoOverflows` ≈ 0 — pending bench (not hardware-verified). If
+  `PROBE twim=off` again, the twimdbg masks name the exact remaining
+  link for round 11.**
 - **Units:** protocol SI — accel **m/s²**, gyro **rad/s**, timestamps
   **ms since session start** on the tracker monotonic clock
   (protocol/README.md). The OpenSpec capture spec's g / deg-per-s wording is
