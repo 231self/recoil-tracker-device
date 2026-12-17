@@ -3,8 +3,8 @@
 // acks/pops, and the no-spill contract when every slot is occupied.
 //
 // Build (from the repo root):
-//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
-//     firmware/host-tests/chunk_queue_test.cpp \
+//   g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker
+//     firmware/host-tests/chunk_queue_test.cpp
 //     firmware/recoil-tracker/chunk_queue.cpp -o build/chunk_queue_test
 //   ./build/chunk_queue_test
 // Exit 0 = all checks pass.
