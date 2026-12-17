@@ -34,12 +34,21 @@ discovery** — see `protocol/gatt-binding.md`.
 {"command":"resume","fromIndex":0}   // re-send starting from chunk index 0
 ```
 
-`accepted:true` advances the device's chunk cursor; `accepted:false`
-(rejected chunk) re-sends the in-flight chunk so it stays resumable.
-The firmware additionally accepts `{"command":"session-start"}` /
-`{"command":"session-stop"}` as **firmware-local bench commands** — they
-are not part of the normative binding (the app writes only acks and
-resume).
+`accepted:true` removes the oldest queued chunk and starts the next queued
+chunk immediately; `accepted:false` (rejected chunk) re-sends the queue
+head so it stays resumable. The queue is bounded (5 serialized-chunk slots
+of 16 KiB): when full, a new segment is dropped before entering the
+record-summary claim (counted as `segDropped` and in identity's
+`discardedChunks`, never overwriting an unacked chunk), and the queue
+head stays offered to the pump so it drains as soon as a subscribed
+central is available. The app re-reads identity on stop and flags any
+increase in `discardedChunks` or `fifoOverflows` as data loss.
+The firmware accepts `{"command":"session-start"}` /
+`{"command":"session-stop"}` as the binding's app-written **session
+control commands** (`protocol/gatt-binding.md`): the app starts a new
+session before capture and stops it before waiting for the terminal
+marker and reconciling record-summary. Boot still starts a session for
+bench use without a central.
 
 ### Record-data transport framing (GATT layer, not part of the contract JSON)
 
@@ -47,12 +56,12 @@ One `SyncChunk` is notified as **fragments**: the **first fragment** is the
 ASCII header `#<chunkIndex>|<totalLen>|` immediately followed by the first
 payload bytes; **subsequent fragments** are raw continuation bytes. The
 consumer reassembles `totalLen` bytes, parses the JSON, and acks via
-control. Fragments are ≤ 20 bytes (minimum ATT payload, MTU 23 − 3), so the
-framing works at the default MTU; a negotiated MTU may carry larger
-fragments (header always first). The **terminal transfer marker** is a
-chunk with `totalLen` 0 (`#<chunkIndex>|0|`), sent when the session stops
-after at least one chunk has been transferred (deferred until any in-flight
-send finishes). The JSON never contains a leading `#` outside strings and
+control. Fragments are up to the negotiated ATT payload (`MTU − 3`, up to
+244 bytes; 20 bytes at the default MTU). The first fragment always begins
+with the header; continuation fragments carry raw payload bytes. The
+**terminal transfer marker** is a chunk with `totalLen` 0
+(`#<chunkIndex>|0|`), sent when the session stops **after every queued
+chunk has been transmitted and acked** (no terminal for an empty queue). The JSON never contains a leading `#` outside strings and
 generated ids are `[A-Za-z0-9_-]`, so a notification starting with `#` is
 unambiguously a header.
 
@@ -768,9 +777,9 @@ watermark between drains).
 - **Sanitization:** every sample is sanitized before it can reach the ring
   (`sample_sanitizer.*`, host-tested): a sample with any NaN/Inf component
   is **dropped entirely** (never zero-filled, never forwarded), and finite
-  out-of-range values are **clamped** to the configured ±4 g / ±2000 dps
-  limits (the BMI270 chip can do ±8 g; this firmware configures ±4 g) and
-  flagged. Dropped samples leave a sub-millisecond hole; the monotonic
+  out-of-range values are **clamped** to the configured ±16 g / ±2000 dps
+  limits (the BMI270 chip can do ±16 g; the magazine-baseplate mounting
+  needs that headroom for live-fire shocks — ±4 g clipped) and flagged. Dropped samples leave a sub-millisecond hole; the monotonic
   timestamp grid is preserved and real losses still count in
   `fifoOverflows`.
 - **Saturation:** samples within ~2.5 % of a range limit set per-axis
@@ -801,7 +810,7 @@ bore frame (**+X toward the muzzle, Y lateral, Z up**), indices in
 
 | Trigger | Axis | Onset threshold (SI) | Sign convention |
 |---|---|---|---|
-| rearward | accel X | ≥ 29.4 m/s² (3 g) | symmetric (`fabsf`), historical `>=` |
+| rearward | accel X | ≥ 29.4 m/s² (3 g) | symmetric (`fabsf`), historical `>=` (candidate open only) |
 | lateral | accel Y | > 39.2 m/s² (4 g) | symmetric — spec writes “+/-4 g” |
 | vertical | accel Z | < −29.4 m/s² (−3 g) | **sign-strict** — spec writes “< -3 g”; Z is up, so only a *downward* impulse opens it (a +Z spike must not) |
 | yaw | gyro Z | > 10.472 rad/s (600 °/s) | symmetric — spec writes “+/-” |
@@ -812,24 +821,74 @@ Release thresholds: the accel triggers fall back below
 `exitGyroThresholdRadS` (1.75 rad/s ≈ 100 °/s — tunable, sits between the
 rest noise floor and the onset threshold).
 
-- **Labels are unchanged**: `recoil` only when the *rearward-axis* accel
-  peak reaches 3 g **and** the flip gyro signature (3.5 rad/s) is present;
-  everything else is `unknown`. The onset trigger never changes the label —
-  a lateral/yaw/pitch onset with a flip-sized gyro peak but no rearward
-  accel stays `unknown`. Direction attribution remains app-side: no field
-  was added to the contract.
+- **Label = multi-phase shot pattern, not one peak pair**: an event is
+  `recoil` only when `shot_pattern.analyzePattern` finds the full mechanical
+  sequence inside the G45 model windows: firing impulse (rearward accel +
+  pitch rotation), a quiet valley, slide rear impact near ~10 ms, quiet
+  valley, and slide return near ~28 ms. Pre-shot trigger movement (small
+  lateral/pitch disturbance) and post-return next-round feed bump are
+  recorded as optional phase flags. Shaking or a single shock without the
+  slide cycle stays `unknown`. The onset trigger still opens an event on
+  any of the five crossings; the label is decided at close from the recorded
+  window. Direction attribution remains app-side: no contract field added.
 - **Axis indices are provisional** until the task 2.5 calibration (samples
   are still board-frame). The rearward-axis default moved `1 → 0`
   (bore-frame X): the old placeholder collided with the spec's Y = lateral
   axis and would have made the lateral trigger unreachable.
-- **Lateral 4 g vs the ±4 g range**: the accelerometer is configured to
-  ±4 g, so `|aY| > 39.2 m/s²` is only crossed by saturated (clamped,
-  39.2266 m/s²) readings — the threshold sits just under the clamp on
-  purpose. Bench tuning may lower it.
+- **Lateral 4 g vs the ±16 g range**: the accelerometer now covers ±16 g
+  (156.9 m/s²), so the 4 g lateral threshold sits well inside the range
+  and is a provisional detection threshold, not a saturation edge. All
+  segmentation thresholds still need calibration against real shots; the
+  planned mount is beneath the pistol magazine base plate, so the rearward
+  bore axis and expected shock levels must be measured there.
 - **Host-tested, not hardware-verified**: `firmware/host-tests/`
   `segmentation_test.cpp` covers crossing-open / below-does-not / sign /
   close timing / labels for every trigger. No board or live-fire run has
   exercised these thresholds yet.
+
+## Analytic shot / slide-cycle model (G45 profile)
+
+`shot_model.*` is a pure host-tested first-order model, not a shot detector
+yet. It converts a firearm + cartridge profile into predicted impulse,
+spring work, minimum slide velocity, and timing so detection can later be
+tied to physics instead of a fixed acceleration threshold.
+
+Current `glock45Profile()` values:
+
+- Official GLOCK 45 specs: barrel 102 mm, slide length 174 mm, slide width
+  25.5 mm, overall 189 mm; 616 g empty, 860 g loaded (17+1).
+- Community/aftermarket proxies (pending bench verification): stripped
+  OEM G45/G19 Gen5 slide ~175 g (6.17 oz), slide travel ~28 mm (1.1 in),
+  spring force 44.5 N at battery and 106.8 N full open (DPM G19/G45 Gen4-5
+  captured system numbers used as a stock 18 lbf proxy).
+- Cartridge default for the user's ~120 gr 9x19 practice ammo: 120 gr at
+  360 m/s, 5.5 gr powder at 1200 m/s gas estimate.
+
+Predicted at boot (also printed on the serial `shot-model` line): total
+recoil impulse ~3.23 N·s, free pistol velocity ~3.75 m/s (~6.05 J),
+spring work ~2.12 J, minimum slide velocity ~4.92 m/s, ideal half-cycle
+~27.9 ms, rearward impact ~10.1 ms. The hand grip, mount stiffness, and
+unmodeled friction change the measured amplitude; these are expected
+budgets/timings, not thresholds.
+
+### Multi-phase shot detector (`shot_pattern.*`)
+
+`shot_pattern.analyzePattern()` runs over the recorded event window at
+segment close (host-tested by `shot_detector_test.cpp`):
+
+1. optional trigger-pull precursor: small lateral accel or pitch rate in
+   the pre-shot context (`T` in the serial `phases=` field),
+2. firing impulse: rearward-axis peak + pitch rotation peak (`S`),
+3. slide rear impact inside the model window around ~10 ms (`R`),
+4. slide return to battery inside the model window around ~28 ms (`B`),
+5. optional next-round feed bump after return (`F`).
+
+`T`/`S`/`R`/`B`/`F` are printed on the serial chunk line only when a
+segment is labelled `recoil`; the heartbeat prints `shots=<confirmed>`.
+Required phases are `S`, `R`, `B`; each impact needs a quiet valley before
+it, timestamp gaps during the cycle reject the shot, and timing windows are
+derived from the G45 `predictSlide` output. Thresholds remain provisional
+until live-fire data under the magazine base plate is recorded.
 
 ## Contract framing & the golden cross-check
 
@@ -893,11 +952,17 @@ once a board is available.
   validated the thresholds**. Still open: the non-recoil classes (tremor,
   trigger-press, rack, mag-change, holster, bump), directional priors from
   handling geometry, and per-platform/ammo tuning.
-- One unacked chunk at a time: a segment completed while a chunk is in
-  flight is **dropped and counted** (`segDropped` in the heartbeat) but
-  **still counted in the record-summary claim**, so a finalize mismatch
-  surfaces that loss as a recovery problem. Full buffer-until-ack retention
-  for multi-hour lossless sync is task 2.4.
+- Bounded chunk queue (5 slots of 16 KiB) with no-spill behavior: queued
+  chunks are acked sequentially and session-stop drains the whole queue
+  before the terminal marker; a segment completed while the queue is full
+  is **dropped and counted** (`segDropped` in the heartbeat and in
+  identity's `discardedChunks`) and **is not added to the record-summary
+  claim**, so transferred claims reconcile; the app re-reads identity on
+  stop and treats increased `discardedChunks`/`fifoOverflows` as data loss
+  needing recovery rather than a complete session.
+  Large chunks are fragmented at the negotiated ATT MTU (up to 244 bytes),
+  which keeps the queue draining quickly. Full multi-hour lossless storage
+  (flash-backed retention) remains task 2.4.
 - **FIFO overflow → garbage samples (root cause of a malformed chunk seen
   in live testing):** under violent motion the BMI270 FIFO overruns
   (`fifoOverflows` in identity), which can yield garbage readings. Defense

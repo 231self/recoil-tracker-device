@@ -31,6 +31,8 @@ void Segmenter::reset(const SegmenterConfig& config) {
   haveLastSample_ = false;
   seq_ = 0;
   emitted_ = 0;
+  confirmedShots_ = 0;
+  lastPattern_ = shot::noPattern();
 }
 
 void Segmenter::pushPre(const ImuCapture::Sample& sample) {
@@ -72,16 +74,16 @@ contract::SegmentRecord Segmenter::closeEvent(uint32_t nowMs) {
   snprintf(idStore, sizeof idStore, "s%lu", (unsigned long)seq_++);
 
   seg.segmentId = idStore;
-  // Label rule is unchanged by the multi-axis triggers: only a rearward
-  // (accel-axis) peak AND the muzzle-flip gyro signature give recoil — an
-  // onset opened by any other trigger falls back to unknown unless the
-  // rearward signature is present in the same window (spec: sharp onset
-  // with rearward acceleration AND muzzle-flip rotation).
-  bool flipSignature = peakGyroAbs_ >= config_.flipGyroThresholdRadS;
-  bool accelSignature =
-      peakAccelAbs_ >= config_.rearwardAccelThresholdMps2;
-  seg.label = (flipSignature && accelSignature) ? contract::Label::Recoil
-                                                : contract::Label::Unknown;
+  // Multi-phase shot classification: the event is Recoil only when the
+  // firing impulse is followed by the model-predicted slide rear impact
+  // and slide return to battery. Trigger pull and next-round feed are
+  // recorded as optional phase features; shaking or other single shocks
+  // stay Unknown. Legacy peak fields remain available for diagnostics.
+  lastPattern_ = shot::analyzePattern(storeAccel_, storeGyro_, storeT_,
+                                      storeCount_, config_.shotDetector);
+  seg.label = lastPattern_.confirmed ? contract::Label::Recoil
+                                     : contract::Label::Unknown;
+  if (lastPattern_.confirmed) confirmedShots_++;
   seg.tStartMs = storeCount_ > 0 ? int32_t(storeT_[0]) : int32_t(nowMs);
   seg.tEndMs =
       storeCount_ > 0 ? int32_t(storeT_[storeCount_ - 1]) : int32_t(nowMs);

@@ -100,7 +100,9 @@ class Service {
   bool parseControl(const char* json, size_t len, ControlCommand& out);
   void writeIdentity();
   TxPumpInputs pumpInputs();   // BLE readiness snapshot (subscribed() is non-const in ArduinoBLE)
-  bool sendNextFragment(const TxPump::Plan& plan);  // transport; false = not sent
+  // Sends one planned fragment; on success writes how many payload bytes
+  // the ATT notification actually carried (MTU truncation included).
+  bool sendNextFragment(const TxPump::Plan& plan, size_t* payloadSent);
 
   char deviceId_[17] = {};   // 16 hex chars + NUL (FICR DEVICEID)
   char firmware_[32] = {};
@@ -116,7 +118,7 @@ class Service {
   BLEStringCharacteristic identityChar_{kIdentityCharUuid, BLERead, 256};
   BLEStringCharacteristic sessionChar_{kSessionCharUuid, BLERead, 64};
   BLEStringCharacteristic summaryChar_{kSummaryCharUuid, BLERead, 96};
-  BLECharacteristic recordsChar_{kRecordsCharUuid, BLENotify, 32};
+  BLECharacteristic recordsChar_{kRecordsCharUuid, BLENotify, TxPump::kMaxFragmentBytes};
   BLECharacteristic controlChar_{kControlCharUuid, BLEWrite, 220};
 
   ControlCommand pending_;

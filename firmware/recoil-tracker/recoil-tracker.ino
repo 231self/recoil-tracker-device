@@ -14,9 +14,11 @@
 #include <Arduino.h>
 
 #include "ble_service.h"
+#include "chunk_queue.h"
 #include "contract_framing.h"
 #include "imu_capture.h"
 #include "segmentation.h"
+#include "shot_model.h"
 
 static const char kFirmwareVersion[] = "0.2.0-dev";
 
@@ -29,17 +31,17 @@ static capture::Segmenter segmenter;
 static char sessionId[32];
 static uint32_t sessionStartMs = 0;
 static bool sessionActive = false;
-static uint32_t chunkSeq = 0;        // next chunk index to build
-static uint32_t droppedSegments = 0;  // completed but blocked by an unacked chunk
+static uint32_t nextChunkSeq = 0;    // next chunk index to assign
+static uint32_t droppedSegments = 0;  // segments not queued (queue full / serialize)
 
-// In-flight chunk: serialized once, buffered until the app acks it
-// (SyncAck), so transfer resumes exactly once after a disconnect.
-static char chunkBuf[32768];
-static size_t chunkBufLen = 0;  // exact serialized length (never strlen)
-static bool chunkInFlight = false;
-static uint32_t chunkInFlightIndex = 0;
-static bool anyChunkSent = false;      // any chunk sent this session
-static bool terminalMarkerPending = false;  // queued once the send drains
+// Bounded queue of serialized chunks awaiting the app's SyncAck. The app
+// drains it continuously while the session runs; session-stop waits for
+// every queued chunk to be acked before queueing the terminal marker.
+static ble::SerializedChunkQueue chunkQueue;
+static bool chunkAwaitingAck = false;   // queue front handed to the pump
+static uint32_t chunkAwaitingIndex = 0;  // its chunk index
+static bool anyChunkQueued = false;      // any chunk queued this session
+static bool terminalMarkerPending = false;  // sent after the queue drains
 static uint32_t discardedChunks = 0;     // failed serialization -> identity
 static uint32_t nonFiniteDroppedAtBoundary = 0;  // belt at ring->segmenter
 
@@ -49,6 +51,10 @@ static rt::Sha256 sessionHash;
 static uint32_t sessionRecordCount = 0;
 static const char kEmptyListHash[] =
     "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+static void setDiscardedChunksMirror() {
+  bleService.setDiscardedChunks(discardedChunks);
+}
 
 static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
   // Queue UNCONDITIONALLY (bug fix): readiness (connected + subscribed)
@@ -66,8 +72,13 @@ static void notifyOrLogChunk(const char* json, size_t len, uint32_t index) {
 static void startSession() {
   sessionStartMs = millis();
   sessionActive = true;
-  chunkSeq = 0;
-  chunkInFlight = false;
+  nextChunkSeq = 0;
+  chunkQueue.clear();
+  chunkAwaitingAck = false;
+  chunkAwaitingIndex = 0;
+  anyChunkQueued = false;
+  terminalMarkerPending = false;
+  droppedSegments = 0;
   bleService.cancelTx();  // never let a stale queued send survive a restart
   capture::SegmenterConfig segConfig;
   segmenter.reset(segConfig);
@@ -76,8 +87,12 @@ static void startSession() {
   sessionHash.init();
   sessionHash.update(reinterpret_cast<const uint8_t*>("["), 1);
   sessionRecordCount = 0;
-  anyChunkSent = false;
   bleService.setRecordSummary(0, kEmptyListHash);
+  // Refresh the identity counters for the new session at once: FIFO
+  // overflows reset with the capture session; discardedChunks stays
+  // boot-monotonic so the app records its baseline right after start.
+  bleService.setFifoOverflows(imuCapture.fifoOverflows());
+  setDiscardedChunksMirror();
 
   // Session id: session-start ms + a 64-bit suffix mixed from BOTH nRF52840
   // FICR DEVICEID words (factory-random, per-device) and micros() (per
@@ -99,17 +114,24 @@ static void startSession() {
 
 static void stopSession() {
   sessionActive = false;
-  // Terminal transfer marker: a chunk with totalLen 0 (gatt-binding.md),
-  // sent after at least one chunk has been transferred.
-  if (anyChunkSent) {
-    if (bleService.txActive()) {
-      terminalMarkerPending = true;  // marker follows the last fragment
-    } else {
-      notifyOrLogChunk("", 0, chunkSeq);
-    }
-    anyChunkSent = false;
+  // Terminal transfer marker (gatt-binding.md): sent only after every
+  // queued chunk has been transmitted AND acked, so ending a session syncs
+  // the whole queue first. An empty session sends no terminal.
+  if (anyChunkQueued) {
+    terminalMarkerPending = true;
   }
   Serial.println("session stop");
+}
+
+// Hands the queue head to the async fragment pump when nothing is being
+// acknowledged yet. The chunk stays in its queue slot (stable pointer)
+// until the matching SyncAck pops it.
+static void submitQueueHeadIfIdle() {
+  if (chunkAwaitingAck || chunkQueue.empty()) return;
+  const ble::SerializedChunkQueue::Chunk& head = chunkQueue.front();
+  chunkAwaitingAck = true;
+  chunkAwaitingIndex = head.index;
+  notifyOrLogChunk(head.data, head.length, head.index);
 }
 
 // Adds a completed segment to the session record claim (record-summary).
@@ -127,39 +149,101 @@ static void recordSegment(const contract::SegmentRecord& seg) {
   bleService.setRecordSummary(sessionRecordCount, hex);
 }
 
-// Serialize + hash one segment as a single-record chunk and hand it to the
-// BLE layer; stays in flight until the app acks it.
+// Serialize one segment into the next free queue slot; only a committed
+// chunk enters the record-summary claim (so a dropped segment can never
+// create a mismatch against what the app can actually receive).
 static void emitSegment(const contract::SegmentRecord& seg) {
-  if (chunkInFlight) {
-    // Skeleton flow control: one unacked chunk at a time. Full record
-    // buffering until ack (multi-hour lossless sync) is OpenSpec task 2.4.
+  char* slot = chunkQueue.writeTail();
+  if (slot == nullptr) {
+    // Bounded queue: never overwrite an unacked chunk and never spill.
+    // Keep trying to drain the head (sync starts automatically once a
+    // central is subscribed); record the loss in the identity's
+    // discardedChunks so the app flags the session instead of finalizing
+    // it as complete. The dropped segment is not added to the claim.
     droppedSegments++;
-    Serial.println("segment dropped (chunk in flight)");
+    discardedChunks++;
+    setDiscardedChunksMirror();
+    submitQueueHeadIfIdle();
+    Serial.println("segment dropped (queue full)");
     return;
   }
   contract::SyncChunk chunk;
   chunk.sessionId = sessionId;
-  chunk.chunkIndex = int32_t(chunkSeq);
+  chunk.chunkIndex = int32_t(nextChunkSeq);
   chunk.segments = &seg;
   chunk.segmentCount = 1;
 
-  int len = contract::serializeChunk(chunk, chunkBuf, sizeof chunkBuf);
+  int len = contract::serializeChunk(
+      chunk, slot, ble::SerializedChunkQueue::kSlotBytes);
   if (len < 0) {
     // Fail closed: serialization aborted (non-finite value, buffer
     // overflow) — discard the WHOLE chunk, never notify/log partial JSON.
     discardedChunks++;
+    droppedSegments++;
+    setDiscardedChunksMirror();
     Serial.println("chunk discarded (serialize failed)");
     return;
   }
-  chunkBufLen = size_t(len);
-  chunkInFlight = true;
-  chunkInFlightIndex = chunkSeq;
-  anyChunkSent = true;
-  notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
+  uint32_t index = nextChunkSeq;
+  if (!chunkQueue.commitTail(index, size_t(len))) {
+    droppedSegments++;
+    discardedChunks++;
+    setDiscardedChunksMirror();
+    Serial.println("chunk discarded (queue commit failed)");
+    return;
+  }
+  nextChunkSeq++;
+  anyChunkQueued = true;
+  recordSegment(seg);  // claim only chunks the queue actually holds
+  Serial.print("chunk enqueued index=");
+  Serial.print(index);
+  Serial.print(" bytes=");
+  Serial.print(len);
+  Serial.print(" label=");
+  Serial.print(contract::labelWireName(seg.label));
+  if (seg.label == contract::Label::Recoil) {
+    const shot::PatternResult& p = segmenter.lastPattern();
+    Serial.print(" phases=");
+    Serial.print(p.triggerPhase ? 'T' : '-');
+    Serial.print(p.shotPhase ? 'S' : '-');
+    Serial.print(p.slideRearImpact ? 'R' : '-');
+    Serial.print(p.slideReturn ? 'B' : '-');
+    Serial.print(p.feedPhase ? 'F' : '-');
+  }
+  Serial.print(" queue=");
+  Serial.println(chunkQueue.size());
+  submitQueueHeadIfIdle();
 }
 
 // Empty-chunk contract self-check: SHA-256 of the canonical empty segments
 // array must equal the pinned golden hash (protocol/golden/empty-list.json).
+// First-order analytic G45 / 120 gr 9mm slide-cycle prediction (printed
+// once at boot; no detection behaviour depends on it yet).
+static void printShotModel() {
+  const shot::FirearmProfile gun = shot::glock45Profile();
+  const shot::CartridgeProfile ammo = shot::cartridge120Gr9mm();
+  const shot::SlidePrediction p = shot::predictSlide(gun, ammo);
+  Serial.print("shot-model gun=");
+  Serial.print(gun.name);
+  Serial.print(" ammo=");
+  Serial.print(ammo.name);
+  Serial.print(" impulse=");
+  Serial.print(p.totalRecoilImpulseNs, 2);
+  Serial.print("Ns freeV=");
+  Serial.print(p.freeRecoilVelocityMps, 2);
+  Serial.print("m/s freeE=");
+  Serial.print(p.freeRecoilEnergyJ, 2);
+  Serial.print("J springWork=");
+  Serial.print(p.springWorkJ, 2);
+  Serial.print("J minSlideV=");
+  Serial.print(p.minSlideVelocityMps, 2);
+  Serial.print("m/s halfCycle=");
+  Serial.print(p.halfCycleMs, 1);
+  Serial.print("ms rearImpact=");
+  Serial.print(p.rearImpactMs, 1);
+  Serial.println("ms");
+}
+
 static bool runEmptyListSelfCheck() {
   char preimage[8];
   int len = contract::serializeSegments(nullptr, 0, preimage, sizeof preimage);
@@ -182,6 +266,7 @@ void setup() {
   Serial.println(contract::kContractVersion);
 
   runEmptyListSelfCheck();
+  printShotModel();
 
   startSession();
 
@@ -204,28 +289,37 @@ void loop() {
     using Type = ble::ControlCommand::Type;
     switch (cmd.type) {
       case Type::Ack:
-        // accepted → chunk delivered exactly once; advance. Rejected →
-        // keep the chunk in flight and re-send it (resumable).
-        if (chunkInFlight && cmd.chunkIndex == int32_t(chunkInFlightIndex)) {
+        // accepted → drop the oldest queued chunk and immediately hand the
+        // next queued chunk to the pump (continuous sync). Rejected → keep
+        // the head queued and re-send it (resumable).
+        if (chunkAwaitingAck && cmd.chunkIndex == int32_t(chunkAwaitingIndex) &&
+            !chunkQueue.empty() &&
+            chunkQueue.front().index == chunkAwaitingIndex) {
+          const ble::SerializedChunkQueue::Chunk& head = chunkQueue.front();
           if (cmd.accepted) {
-            chunkInFlight = false;
-            chunkSeq++;
+            chunkAwaitingAck = false;
+            chunkQueue.popFront();
             Serial.print("ack chunk ");
-            Serial.println(chunkInFlightIndex);
+            Serial.println(cmd.chunkIndex);
+            submitQueueHeadIfIdle();
           } else {
             Serial.print("nack chunk, resent ");
-            Serial.println(chunkInFlightIndex);
-            notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
+            Serial.println(chunkAwaitingIndex);
+            notifyOrLogChunk(head.data, head.length, head.index);
           }
         }
         break;
       case Type::Resume:
-        // Resume-from-index: re-send the retained in-flight chunk when the
-        // app asks for it (chunks already acked are gone in this skeleton).
-        if (chunkInFlight && cmd.fromIndex == int32_t(chunkInFlightIndex)) {
-          notifyOrLogChunk(chunkBuf, chunkBufLen, chunkInFlightIndex);
+        // Resume-from-index: re-send the retained queue head when the app
+        // asks for it (acked chunks have already been removed).
+        if (!chunkQueue.empty() &&
+            cmd.fromIndex == int32_t(chunkQueue.front().index)) {
+          const ble::SerializedChunkQueue::Chunk& head = chunkQueue.front();
+          chunkAwaitingAck = true;
+          chunkAwaitingIndex = head.index;
+          notifyOrLogChunk(head.data, head.length, head.index);
           Serial.print("resume resent chunk ");
-          Serial.println(chunkInFlightIndex);
+          Serial.println(head.index);
         } else {
           Serial.print("resume ignored from index ");
           Serial.println(cmd.fromIndex);
@@ -245,9 +339,12 @@ void loop() {
   // Transmit at most one record-data fragment this pass (resumes where it
   // left off — no resume command needed mid-send).
   bleService.pumpTx();
-  if (terminalMarkerPending && !bleService.txActive()) {
+  // Drain before terminal: the stop marker follows the last acked chunk.
+  if (terminalMarkerPending && chunkQueue.empty() && !chunkAwaitingAck &&
+      !bleService.txActive()) {
     terminalMarkerPending = false;
-    notifyOrLogChunk("", 0, chunkSeq);
+    anyChunkQueued = false;
+    notifyOrLogChunk("", 0, nextChunkSeq);
   }
 
   // Capture -> ring buffer -> segmenter -> chunk framing.
@@ -269,8 +366,7 @@ void loop() {
     }
     contract::SegmentRecord seg;
     if (segmenter.push(sample, seg)) {
-      recordSegment(seg);  // claimed regardless of delivery (see README)
-      emitSegment(seg);
+      emitSegment(seg);  // queues + claims on success; drops honestly if full
     }
   }
 
@@ -294,10 +390,16 @@ void loop() {
     Serial.print(segmenter.segmentsEmitted());
     Serial.print(" trigger=");
     Serial.print(segmenter.lastTriggerName());  // axis|yaw|pitch|none
+    Serial.print(" shots=");
+    Serial.print(segmenter.shotConfirmations());
     Serial.print(" segDropped=");
     Serial.print(droppedSegments);
     Serial.print(" chunk=");
-    Serial.print(chunkInFlight ? "inflight" : "idle");
+    Serial.print(chunkAwaitingAck ? "inflight" : "idle");
+    Serial.print(" queue=");
+    Serial.print(chunkQueue.size());
+    Serial.print("/");
+    Serial.print(ble::SerializedChunkQueue::kSlots);
     Serial.print(" fifoOverflows=");
     Serial.print(imuCapture.fifoOverflows());
     Serial.print(" nonFinite=");

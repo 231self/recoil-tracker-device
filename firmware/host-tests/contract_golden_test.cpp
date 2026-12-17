@@ -294,8 +294,8 @@ void testSanitizeSample() {
         "sanitize rejects Inf component");
 
   uint8_t sat = 0;
-  a[0] = 100.0f;
-  a[1] = -100.0f;
+  a[0] = 200.0f;
+  a[1] = -200.0f;
   a[2] = 5.0f;
   g[0] = 0.0f;
   g[1] = 1000.0f;

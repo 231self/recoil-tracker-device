@@ -29,6 +29,12 @@ void TxPump::cancel() {
   json_ = nullptr;
 }
 
+void TxPump::setFragmentBytes(size_t bytes) {
+  if (bytes < kFragmentBytes) bytes = kFragmentBytes;
+  if (bytes > kMaxFragmentBytes) bytes = kMaxFragmentBytes;
+  fragmentBytes_ = bytes;
+}
+
 bool TxPump::shouldAttempt(const TxPumpInputs& in) {
   if (!active_ || error_) return false;
   if (!in.connected) return false;    // blocked: no central
@@ -48,19 +54,19 @@ TxPump::Plan TxPump::plan() {
     char tmp[24];
     int hlen = snprintf(tmp, sizeof tmp, "#%lu|%lu|",
                         (unsigned long)chunkIndex_, (unsigned long)total_);
-    if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) return p;  // Err via buildHeader
+    if (hlen <= 0 || size_t(hlen) >= fragmentBytes_) return p;  // Err via buildHeader
     p.header = true;
     p.headerBytes = size_t(hlen);
     size_t take = total_ - offset_;
-    if (take > kFragmentBytes - p.headerBytes) {
-      take = kFragmentBytes - p.headerBytes;
+    if (take > fragmentBytes_ - p.headerBytes) {
+      take = fragmentBytes_ - p.headerBytes;
     }
     p.payload = json_ + offset_;
     p.payloadBytes = take;
     p.totalBytes = p.headerBytes + take;
   } else {
     size_t take = total_ - offset_;
-    if (take > kFragmentBytes) take = kFragmentBytes;
+    if (take > fragmentBytes_) take = fragmentBytes_;
     p.payload = json_ + offset_;
     p.payloadBytes = take;
     p.totalBytes = take;
@@ -70,15 +76,23 @@ TxPump::Plan TxPump::plan() {
 }
 
 void TxPump::commit(bool sent, uint32_t durationUs) {
+  commit(sent, durationUs, sent ? pending_.payloadBytes : 0);
+}
+
+void TxPump::commit(bool sent, uint32_t durationUs,
+                    size_t actualPayloadBytes) {
   attempts_++;
   if (!sent) {
     stalls_++;  // nothing advanced; retried on the next eligible pass
     return;
   }
+  if (actualPayloadBytes > pending_.payloadBytes) {
+    actualPayloadBytes = pending_.payloadBytes;
+  }
   fragments_++;
-  bytes_ += uint32_t(pending_.payloadBytes);
+  bytes_ += uint32_t(actualPayloadBytes);
   if (pending_.header) headerPending_ = false;
-  offset_ += pending_.payloadBytes;
+  offset_ += actualPayloadBytes;
 
   if (durationUs >= kStallThresholdUs) {
     // The send blocked inside the library's TX-credit wait — back off.
@@ -129,7 +143,7 @@ const char* TxPump::stateName(const TxPumpInputs& in) const {
 int TxPump::buildHeader(char* out, size_t cap) {
   int hlen = snprintf(out, cap, "#%lu|%lu|", (unsigned long)chunkIndex_,
                       (unsigned long)total_);
-  if (hlen <= 0 || size_t(hlen) >= kFragmentBytes) {
+  if (hlen <= 0 || size_t(hlen) >= fragmentBytes_) {
     error_ = true;  // defensive: header can never fit a fragment
     active_ = false;
     return -1;

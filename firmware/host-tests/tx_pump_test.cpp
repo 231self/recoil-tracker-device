@@ -194,6 +194,55 @@ void testCancelAndSessionRestart() {
         "cancel -> idle (session restart drops stale sends)");
 }
 
+
+void testLargeFragmentBudgetAndMtuTruncationCommit() {
+  ble::TxPump pump;
+  pump.setFragmentBytes(ble::TxPump::kMaxFragmentBytes);
+  check(pump.fragmentBytes() == 244, "fragment budget clamped to 244 max");
+  pump.setFragmentBytes(1);
+  check(pump.fragmentBytes() == 20, "fragment budget clamped to 20 min");
+  pump.setFragmentBytes(ble::TxPump::kMaxFragmentBytes);
+
+  static char kJson[301];
+  for (size_t i = 0; i < 300; ++i) kJson[i] = char('a' + (i % 26));
+  kJson[300] = '\0';
+  pump.queue(kJson, 300, 0, 0);
+  check(pump.shouldAttempt({true, true, 0}), "large-budget attempt 1");
+  ble::TxPump::Plan plan = pump.plan();
+  // Header "#0|300|" is 7 bytes; budget 244 -> 237 payload bytes planned.
+  check(plan.header && plan.headerBytes == 7 && plan.payloadBytes == 237 &&
+            plan.totalBytes == 244,
+        "planned first fragment fills the 244-byte budget",
+        std::to_string(plan.payloadBytes));
+  // A default-MTU central truncates the notification to 20 bytes:
+  // 7 header bytes + 13 payload bytes actually sent.
+  pump.commit(true, 100, 13);
+  check(pump.progress() == 13 && pump.bytesSent() == 13,
+        "partial commit advances only by the MTU-truncated payload",
+        std::to_string(pump.progress()));
+
+  check(pump.shouldAttempt({true, true, ble::TxPump::kInitialIntervalUs}),
+        "large-budget attempt 2");
+  plan = pump.plan();
+  check(!plan.header && plan.payloadBytes == 244,
+        "continuation plans the full 244-byte budget",
+        std::to_string(plan.payloadBytes));
+  pump.commit(true, 100, 244);  // peer MTU 247 carried the whole fragment
+  check(pump.progress() == 257, "second fragment advances by 244",
+        std::to_string(pump.progress()));
+
+  check(pump.shouldAttempt({true, true, 2 * ble::TxPump::kInitialIntervalUs}),
+        "large-budget final attempt");
+  plan = pump.plan();
+  check(!plan.header && plan.payloadBytes == 43 && plan.payload[0] == kJson[257],
+        "final fragment starts at the truncated offset",
+        std::to_string(plan.payloadBytes));
+  pump.commit(true, 100, 43);
+  check(!pump.active() && pump.progress() == 300 && pump.bytesSent() == 300,
+        "truncated + full fragments together complete the chunk",
+        std::to_string(pump.bytesSent()));
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +250,7 @@ int main() {
   testTerminalMarker();
   testFailureAndBackoff();
   testCancelAndSessionRestart();
+  testLargeFragmentBudgetAndMtuTruncationCommit();
 
   if (failures == 0) {
     std::printf("TX_PUMP_TESTS_OK\n");

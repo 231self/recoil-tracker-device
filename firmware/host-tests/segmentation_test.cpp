@@ -109,13 +109,37 @@ void testRearwardTrigger() {
   check(std::string(open.seg.lastTriggerName()) == "axis",
         "rearward: heartbeat trigger name is axis");
 
-  // Rearward onset WITH the muzzle-flip gyro signature -> recoil.
-  Rig flip(cfg);
-  flip.run(4, 40.0f, 0, 0, 0, 4.0f, 0);  // 4 rad/s pitch, < 450 deg/s
-  flip.run(2, 40.0f, 0, 0, 0, 4.0f, 0);
-  expectCloseTiming(flip, 0, 0, 0, 0, 4.0f, 0, cfg.postContextSamples);
-  check(flip.out.label == contract::Label::Recoil,
-        "rearward: onset + flip signature -> recoil");
+  // Rearward onset WITH the full mechanical shot sequence (firing impulse
+  // + slide rear impact + slide return inside the G45 model windows) -> recoil.
+  {
+    capture::SegmenterConfig shotCfg = testConfig();
+    shotCfg.postContextSamples = 60;  // capture the slide cycle after release
+    Rig flip(shotCfg);
+    flip.run(10, 0, 0, 9.8f, 0, 0, 0);          // pre-context
+    flip.run(4, 40.0f, 0, 9.8f, 0, 4.0f, 0);    // firing impulse (t=10..13)
+    flip.run(3, 0, 0, 9.8f, 0, 0, 0);           // release -> PostContext
+    // Slide rear impact at t=20 (+10 ms from onset), return at t=38 (+28 ms).
+    flip.run(3, 0, 0, 9.8f, 0, 0, 0);
+    flip.step(15.0f, 0, 9.8f, 0, 0, 0);
+    flip.run(17, 0, 0, 9.8f, 0, 0, 0);
+    flip.step(12.0f, 0, 9.8f, 0, 0, 0);
+    flip.run(60, 0, 0, 9.8f, 0, 0, 0);
+    check(flip.emitted == 1, "full shot: emits one recoil segment");
+    check(flip.out.label == contract::Label::Recoil,
+          "full mechanical shot sequence -> recoil");
+    check(flip.seg.shotConfirmations() == 1, "shot confirmation counted");
+    check(flip.seg.lastPattern().confirmed, "pattern result confirmed");
+  }
+
+  // Same single impulse WITHOUT slide impacts is only Unknown now.
+  {
+    Rig shake(cfg);
+    shake.run(4, 40.0f, 0, 0, 0, 4.0f, 0);
+    shake.run(2, 40.0f, 0, 0, 0, 4.0f, 0);
+    expectCloseTiming(shake, 0, 0, 0, 0, 4.0f, 0, cfg.postContextSamples);
+    check(shake.out.label == contract::Label::Unknown,
+          "single impulse + flip gyro without slide cycle -> unknown");
+  }
 }
 
 // --- Lateral trigger (|aY| > 4 g, symmetric) --------------------------

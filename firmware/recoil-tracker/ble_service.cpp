@@ -87,6 +87,10 @@ bool Service::begin(const char* firmwareVersion, const char* sessionId,
   service_.addCharacteristic(summaryChar_);
   service_.addCharacteristic(recordsChar_);
   service_.addCharacteristic(controlChar_);
+  // Plan up to the largest ATT notification payload; ArduinoBLE truncates
+  // each notification to the negotiated peer MTU and reports the actual
+  // bytes written, so a default-MTU central still works.
+  pump_.setFragmentBytes(TxPump::kMaxFragmentBytes);
 
   if (!BLE.begin()) return false;
   BLE.setLocalName(kDeviceLocalName);
@@ -211,12 +215,12 @@ const char* Service::txState() {
   return pump_.stateName(in);
 }
 
-bool Service::sendNextFragment(const TxPump::Plan& plan) {
+bool Service::sendNextFragment(const TxPump::Plan& plan, size_t* payloadSent) {
   // protocol/gatt-binding.md record-data framing: the header
   // "#<chunkIndex>|<totalLen>|" shares the first fragment with the first
   // payload bytes; later fragments are raw continuation bytes. A chunk
   // with totalLen 0 is the terminal transfer marker (header only).
-  char fragment[TxPump::kFragmentBytes + 1];
+  char fragment[TxPump::kMaxFragmentBytes + 1];
   size_t offset = 0;
 
   if (plan.header) {
@@ -230,11 +234,18 @@ bool Service::sendNextFragment(const TxPump::Plan& plan) {
   }
 
   // ArduinoBLE 2.1.1: writeValue() on a BLENotify characteristic with the
-  // CCCD enabled sends the notification; 0 means no peer. The fragment is
-  // addressed to the record-data characteristic handle only.
+  // CCCD enabled sends the notification; 0 means no peer. handleNotify()
+  // truncates the payload to the peer's negotiated ATT MTU and returns
+  // the bytes actually carried, so the pump advances by the real amount.
   int written = recordsChar_.writeValue(static_cast<const void*>(fragment),
                                         int(offset));
-  return written == int(offset);
+  if (written <= 0 || size_t(written) > offset) return false;
+  size_t headerBytes = plan.header ? plan.headerBytes : 0;
+  if (size_t(written) < headerBytes) return false;
+  size_t payload = size_t(written) - headerBytes;
+  if (payload > plan.payloadBytes) payload = plan.payloadBytes;
+  *payloadSent = payload;
+  return true;
 }
 
 void Service::pumpTx() {
@@ -247,10 +258,15 @@ void Service::pumpTx() {
   if (!pump_.shouldAttempt(in)) return;  // blocked / waiting-cccd / pacing
 
   TxPump::Plan plan = pump_.plan();
+  size_t payloadSent = 0;
   uint32_t t0 = micros();
-  bool sent = sendNextFragment(plan);
+  bool sent = sendNextFragment(plan, &payloadSent);
   uint32_t dt = micros() - t0;
-  pump_.commit(sent, dt);
+  if (sent) {
+    pump_.commit(true, dt, payloadSent);
+  } else {
+    pump_.commit(false, dt);
+  }
 }
 
 }  // namespace ble

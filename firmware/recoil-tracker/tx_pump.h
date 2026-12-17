@@ -39,12 +39,13 @@ class TxPump {
     Err,           // header could not be built (defensive)
   };
 
-  static constexpr uint32_t kInitialIntervalUs = 30000;  // conservative start
+  static constexpr uint32_t kInitialIntervalUs = 10000;  // conservative start
   static constexpr uint32_t kMinIntervalUs = 5000;       // never faster
   static constexpr uint32_t kMaxIntervalUs = 100000;     // backoff cap
   static constexpr uint32_t kStallThresholdUs = 5000;    // send blocked >= 5 ms
-  static constexpr uint32_t kFastShrinkStreak = 32;      // fast sends before speed-up
-  static constexpr size_t kFragmentBytes = 20;  // min ATT payload (MTU 23 - 3)
+  static constexpr uint32_t kFastShrinkStreak = 8;       // fast sends before speed-up
+  static constexpr size_t kFragmentBytes = 20;  // default / minimum ATT payload (MTU 23 - 3)
+  static constexpr size_t kMaxFragmentBytes = 244;  // max ATT notify payload (MTU 247 - 3)
 
   // What the transport must transmit on the current attempt.
   struct Plan {
@@ -62,17 +63,30 @@ class TxPump {
              uint32_t nowUs);
   void cancel();
 
+  // Maximum fragment budget planned per attempt. The firmware sets this
+  // to kMaxFragmentBytes and lets ArduinoBLE truncate to the negotiated
+  // peer MTU; commit() receives the actual payload bytes the stack wrote
+  // so the offset advances by the truncated amount too (a default-MTU
+  // peer works unchanged). Clamped to [kFragmentBytes, kMaxFragmentBytes].
+  void setFragmentBytes(size_t bytes);
+  size_t fragmentBytes() const { return fragmentBytes_; }
+
   // True when readiness + pacing allow ONE fragment attempt this pass.
   // When true, the caller must call plan(), transmit, then commit().
   bool shouldAttempt(const TxPumpInputs& in);
   Plan plan();  // valid after shouldAttempt() returned true
   void commit(bool sent, uint32_t durationUs);
+  /**
+   * Commit an attempt whose transport wrote only [actualPayloadBytes] of
+   * the planned payload (ATT MTU truncation).
+   */
+  void commit(bool sent, uint32_t durationUs, size_t actualPayloadBytes);
 
   State state(const TxPumpInputs& in) const;
   const char* stateName(const TxPumpInputs& in) const;  // heartbeat spelling
 
   // "#<chunkIndex>|<totalLen>|" — writes the header and returns its
-  // length, or -1 when it cannot fit kFragmentBytes (marks Err).
+  // length, or -1 when it cannot fit fragmentBytes_ (marks Err).
   int buildHeader(char* out, size_t cap);
 
   bool active() const { return active_; }
@@ -87,6 +101,7 @@ class TxPump {
   const char* json_ = nullptr;
   size_t total_ = 0;
   size_t offset_ = 0;
+  size_t fragmentBytes_ = kFragmentBytes;
   uint32_t chunkIndex_ = 0;
   bool active_ = false;
   bool headerPending_ = true;

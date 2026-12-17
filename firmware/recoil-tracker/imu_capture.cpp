@@ -24,7 +24,7 @@ namespace {
 constexpr float kGToMps2 = 9.80665f;
 constexpr float kDpsToRad = 0.017453292519943295f;  // pi / 180
 // Saturation thresholds (SI): flag when |value| is within ~2.5% of the
-// configured range limits (+/-4 g = 39.2266 m/s^2, +/-2000 dps).
+// configured range limits (+/-16 g = 156.9064 m/s^2, +/-2000 dps).
 constexpr float kAccelSatMps2 = 38.245935f;  // 3.9 g
 constexpr float kGyroSatRadS = 33.161356f;   // 1900 dps
 
@@ -608,9 +608,9 @@ class TrackerImu : public BoschSensorClass {
     uint16_t idx = uint16_t(fastRemaining_ - 1);
     const bmi2_sens_axes_data& a = fastAccel_[idx];
     const bmi2_sens_axes_data& g = fastGyro_[idx];
-    accelG[0] = -float(a.y) / 8192.0f;
-    accelG[1] = -float(a.x) / 8192.0f;
-    accelG[2] = float(a.z) / 8192.0f;
+    accelG[0] = -float(a.y) / 2048.0f;
+    accelG[1] = -float(a.x) / 2048.0f;
+    accelG[2] = float(a.z) / 2048.0f;
     gyroDps[0] = -float(g.y) / 16.384f;
     gyroDps[1] = -float(g.x) / 16.384f;
     gyroDps[2] = float(g.z) / 16.384f;
@@ -639,7 +639,7 @@ class TrackerImu : public BoschSensorClass {
     sens_cfg[0].cfg.acc.bwp = BMI2_ACC_OSR2_AVG2;
     sens_cfg[0].cfg.acc.odr = BMI2_ACC_ODR_1600HZ;
     sens_cfg[0].cfg.acc.filter_perf = BMI2_PERF_OPT_MODE;
-    sens_cfg[0].cfg.acc.range = BMI2_ACC_RANGE_4G;
+    sens_cfg[0].cfg.acc.range = BMI2_ACC_RANGE_16G;
     sens_cfg[1].type = BMI2_GYRO;
     sens_cfg[1].cfg.gyr.filter_perf = BMI2_PERF_OPT_MODE;
     sens_cfg[1].cfg.gyr.bwp = BMI2_GYR_OSR2_MODE;
@@ -1311,7 +1311,7 @@ void ImuCapture::push(const float accelG[3], const float gyroDps[3],
   // non-finite components reject the whole sample (dropped here; the ring
   // stays clean, the time grid stays monotonic — the hole is sub-ms and
   // real losses still show in fifoOverflows); out-of-range values are
-  // clamped to the configured +/-4 g / +/-2000 dps limits and flagged.
+  // clamped to the configured +/-16 g / +/-2000 dps limits and flagged.
   float accel[3];
   float gyro[3];
   for (int i = 0; i < 3; i++) {

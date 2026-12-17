@@ -22,12 +22,15 @@
 
 #include "contract_framing.h"
 #include "imu_capture.h"
+#include "shot_pattern.h"
 
 namespace capture {
 
 struct SegmenterConfig {
-  // Placeholder thresholds (untuned — task 2.2): 3 g rearward onset,
-  // 1 g release, 3.5 rad/s flip signature.
+  // Candidate event-opening thresholds (still provisional): 3 g rearward
+  // onset, 1 g release. The recoil/unknown label is decided by the
+  // multi-phase shot pattern analyzer (shotDetector below), not by a
+  // single peak pair.
   float rearwardAccelThresholdMps2 = 29.4f;
   float exitAccelThresholdMps2 = 9.81f;
   float flipGyroThresholdRadS = 3.5f;
@@ -52,12 +55,16 @@ struct SegmenterConfig {
   //                                opens this trigger (a +Z spike must not)
   //   yaw      |wZ| > 600 deg/s    spec writes "+/-"     -> symmetric
   //   pitch    |wY| > 450 deg/s    spec writes "+/-"     -> symmetric
-  // The lateral threshold sits just under the sanitizer's +-4 g clamp
-  // (39.2266 m/s^2), so a saturated reading can still cross it.
+  // The lateral threshold is 4 g (provisional); the capture range is now
+  // +-16 g so real live-fire shocks are no longer clipped at 4 g.
   float lateralAccelThresholdMps2 = 39.2f;   // 4 g (4 * 9.8)
   float verticalAccelThresholdMps2 = 29.4f;  // 3 g (3 * 9.8), fires on -Z
   float yawRateThresholdRadS = 10.472f;      // 600 deg/s
   float pitchRateThresholdRadS = 7.854f;     // 450 deg/s
+  // Multi-phase shot detector timing from the G45/120 gr model
+  // (shot_pattern.h). A segment is Recoil only when trigger/motion +
+  // firing impulse + slide rear impact + slide return all fit.
+  shot::DetectorConfig shotDetector = shot::g45DetectorConfig();
   // Release threshold for the rate triggers (accel triggers use
   // exitAccelThresholdMps2): an event closes once the opening rate falls
   // below this — between the rest noise floor and the onset threshold.
@@ -91,6 +98,8 @@ class Segmenter {
   bool push(const ImuCapture::Sample& sample, contract::SegmentRecord& out);
 
   uint32_t segmentsEmitted() const { return emitted_; }
+  uint32_t shotConfirmations() const { return confirmedShots_; }
+  const shot::PatternResult& lastPattern() const { return lastPattern_; }
 
   // Heartbeat spelling of the trigger that opened the event in flight
   // (else the last emitted one): "axis" for any accelerometer-axis onset
@@ -137,6 +146,8 @@ class Segmenter {
 
   uint32_t seq_ = 0;  // next segment id suffix (s<seq>)
   uint32_t emitted_ = 0;
+  uint32_t confirmedShots_ = 0;
+  shot::PatternResult lastPattern_ = shot::noPattern();
 };
 
 }  // namespace capture

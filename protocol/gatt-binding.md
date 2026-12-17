@@ -47,9 +47,16 @@ UTF-8 JSON:
   but never delivered (FIFO overrun); drain jitter and buffered backlog do
   not count. Zeroed at session start (including boot), monotonic within a
   session.
-- `discardedChunks` — running count of chunks the firmware refused to send
-  because serialization failed (e.g. a non-finite sample value); such a
-  chunk is discarded whole and never transmitted; monotonic for the boot.
+- `discardedChunks` — running count of segments the firmware refused to
+  retain: serialization failed (e.g. a non-finite sample value, discarded
+  whole) or the bounded chunk queue was full. A discarded segment is never
+  transmitted and never added to the record-summary claim; monotonic for
+  the boot. The app SHALL re-read identity after `session-stop` and treat
+  any increase since session start as data loss (needs recovery), never as
+  a complete session.
+- `fifoOverflows` resets at `session-start`; the app SHALL compare its
+  stop-time value with the start-time baseline and treat an increase as
+  data loss (needs recovery).
 - `txStalls` — running count of record-data fragment sends that stalled
   inside the BLE stack's TX-credit wait or failed and had to be retried;
   monotonic for the boot (send progress itself is observable over serial
@@ -76,8 +83,11 @@ ASCII, no JSON:
 
 The device's claimed session totals:
 
-- `recordCount` — number of `SegmentRecord`s produced in the current
-  session (segments the device claims, whether or not delivery succeeded).
+- `recordCount` — number of `SegmentRecord`s committed to the current
+  session's bounded chunk queue (successfully serialized and retained for
+  delivery). A segment dropped because the queue is full or its
+  serialization failed is **not** claimed; the firmware counts it in its
+  heartbeat diagnostics instead.
 - `contentHash` — SHA-256 (lowercase hex) over the canonical JSON of the
   session's **full** segments array — the same encoding as a chunk's
   `contentHash` preimage (`[seg0,seg1,…]`, compact, declaration order,
@@ -98,16 +108,26 @@ Contract `SyncChunk` JSON, **fragmented**:
 - The consumer reassembles until `totalLen` bytes of payload have been
   received, then parses the `SyncChunk` JSON and acks it via control.
 - Works at the default 23-byte MTU (20-byte payloads) and with negotiated
-  MTU (fragments may be larger; the header is always first).
+  MTU (**fragments up to `MTU − 3`, max 244 bytes**; the header is always
+  first; a fixed 20-byte fragment assumption is invalid).
 - **Terminal transfer marker** = a chunk with `totalLen` 0 (header only,
-  no payload): the device sends `#<chunkIndex>|0|` when the session stops
-  after at least one chunk has been transferred, marking end of transfer.
-- **Queue-and-send semantics:** the device queues every chunk regardless of
-  connection state. Transmission of a queued chunk starts **by itself** once
-  a central is connected and record-data is subscribed — no resume command
-  is needed to start a queued transfer, and the send offset survives
-  disconnects (an in-flight chunk continues on reconnect). `resume` remains
-  the app's way to re-send from a given index.
+  no payload): the device sends `#<chunkIndex>|0|` with the next chunk
+  index after every queued chunk has been transmitted and acked when the
+  session stops with at least one queued chunk, marking end of transfer.
+  An empty session sends no terminal marker.
+- **Queue-and-send semantics:** the device keeps a **bounded queue** of
+  serialized chunks awaiting ack regardless of connection state (no
+  overwrite / no spill). Transmission of the queue head starts **by
+  itself** once a central is connected and record-data is subscribed — no
+  resume command is needed to start or continue a queued transfer, and the
+  send offset survives disconnects. Each accepted ack removes the head and
+  the next queued chunk starts immediately. When the queue is full a new
+  segment is dropped **before** entering the record-summary claim and is
+  counted in firmware diagnostics (`segDropped` and the boot-monotonic
+  identity `discardedChunks`) and never reported as a complete session.
+  When the queue is full the firmware keeps the queue head offered to the
+  pump so it drains as soon as a subscribed central is available; `resume`
+  re-sends the queue head from its index.
 
 ### 05 control (WRITE)
 
@@ -120,10 +140,38 @@ Contract `SyncChunk` JSON, **fragmented**:
 ```
 
   meaning: re-send starting from chunk index `N` (the device re-sends its
-  retained in-flight chunk when `fromIndex` matches it).
+  retained queue head when `fromIndex` matches it).
+
+- Session control commands are binding commands written by the app:
+
+```json
+{"command":"session-start"}
+{"command":"session-stop"}
+```
+
+  **`session-start`** starts a new capture session on the tracker: it
+  assigns a new session id, zeroes the session's record claim (summary
+  `0:<empty-list hash>`), resets segment ids and cancels any stale queued
+  send. The app SHALL write it before a new tracking session, then re-read
+  the session and record-summary characteristics before starting the
+  transfer; the values read before the start belong to the previous
+  session and MUST NOT be used for the new one.
+
+  **`session-stop`** ends the active session: no further segments are
+  produced. The tracker drains **every queued chunk** (the app acks each
+  one, releasing the next) and then sends the terminal transfer marker
+  (`#<chunkIndex>|0|`) with the next chunk index when at least one chunk was
+  queued in the session; a session with no queued chunks sends no terminal
+  marker. The app SHALL wait for the terminal marker (or observe the final
+  record-summary claim when the session is empty), re-read record-summary,
+  and reconcile before finalizing.
 
 ## Session lifecycle note
 
-Session start/stop observed on the wire is device-local (a session starts
-at boot and at device-initiated restart); this binding defines no
-app-written session control beyond ack and resume.
+Session start/stop is app-controlled through the control characteristic
+commands above. A boot (or device-initiated restart) begins a session so
+the tracker can be advertised and bench-tested without a central; the app
+starts its own session with `session-start` and ends it with
+`session-stop`. The record-data terminal marker belongs to that explicit
+stop, so a session is only complete after its terminal has been received
+and acked (or its final claim confirms an empty transfer).

@@ -23,11 +23,11 @@ static constexpr uint8_t kSatGyroX = 1u << 3;
 static constexpr uint8_t kSatGyroY = 1u << 4;
 static constexpr uint8_t kSatGyroZ = 1u << 5;
 
-// SI limits of the configured BMI270 ranges: accel +/-4 g, gyro
-// +/-2000 dps (the chip can do +/-8 g, but this firmware configures +/-4 g
-// — see TrackerImu::configure_sensor).
+// SI limits of the configured BMI270 ranges: accel +/-16 g (magazine
+// baseplate mount needs headroom for live-fire shocks; +/-4 g clipped),
+// gyro +/-2000 dps — see TrackerImu::configure_sensor.
 struct SanitizeLimits {
-  float accelMps2 = 39.2266f;   // 4 g * 9.80665 m/s^2 per g
+  float accelMps2 = 156.9064f;  // 16 g * 9.80665 m/s^2 per g
   float gyroRadS = 34.906585f;  // 2000 deg/s expressed in rad/s
 };
 

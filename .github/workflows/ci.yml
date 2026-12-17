@@ -53,6 +53,27 @@ jobs:
             -o build/tx_pump_test
           ./build/tx_pump_test
 
+      - name: Chunk queue tests (host)
+        # Bounded serialized-chunk ring: FIFO order across wrap-around and
+        # the no-spill contract when every slot is occupied.
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/chunk_queue_test.cpp \
+            firmware/recoil-tracker/chunk_queue.cpp \
+            -o build/chunk_queue_test
+          ./build/chunk_queue_test
+
+      - name: Shot model tests (host)
+        # Analytic G45 / 120 gr slide-cycle budget and timing sanity checks.
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/shot_model_test.cpp \
+            firmware/recoil-tracker/shot_model.cpp \
+            -o build/shot_model_test
+          ./build/shot_model_test
+
       - name: Segmentation trigger tests (host)
         # Multi-axis onset triggers (rearward/lateral/vertical/yaw/pitch):
         # a crossing opens, a below-threshold signal does not, the sign
@@ -64,8 +85,22 @@ jobs:
           g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
             firmware/host-tests/segmentation_test.cpp \
             firmware/recoil-tracker/segmentation.cpp \
+            firmware/recoil-tracker/shot_pattern.cpp \
+            firmware/recoil-tracker/shot_model.cpp \
             -o build/segmentation_test
           ./build/segmentation_test
+
+      - name: Shot detector tests (host)
+        # Multi-phase shot pattern (firing impulse -> slide rear impact ->
+        # slide return -> optional feed) against model-derived G45 windows.
+        run: |
+          mkdir -p build
+          g++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/recoil-tracker \
+            firmware/host-tests/shot_detector_test.cpp \
+            firmware/recoil-tracker/shot_pattern.cpp \
+            firmware/recoil-tracker/shot_model.cpp \
+            -o build/shot_detector_test
+          ./build/shot_detector_test
 
       - name: FIFO boundary test (host)
         # Drain-batch buffer contract against the REAL Bosch extractor

@@ -55,7 +55,7 @@ class ImuCapture {
     uint8_t satFlags;    // capture::kSat* bitmask
   };
 
-  // Initializes the BMI270 at 1600 Hz accel+gyro ODR, +/-4 g and
+  // Initializes the BMI270 at 1600 Hz accel+gyro ODR, +/-16 g and
   // +/-2000 dps ranges, and arms the FIFO watermark interrupt (INT1).
   // sessionStartMs anchors sample timestamps to the session clock.
   bool begin(uint32_t sessionStartMs);
